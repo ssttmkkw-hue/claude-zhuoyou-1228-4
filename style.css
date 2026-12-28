@@ -126,7 +126,7 @@ details h4 { margin: 4px 0 2px; font-size: 14px; } details p { font-size: 14px; 
 .matrix { display: none; }
 
 .panel { grid-area: panel; border-top: 1px solid var(--line); background: var(--bg2); padding: 6px 8px; max-height: 52vh; max-height: 52dvh; overflow-y: auto; }
-.panel.idle-watch { display: none; }
+.panel.idle-watch .last { display: none; }
 .panel h3 { font-size: 15px; margin-bottom: 5px; color: var(--gold); }
 .panel .row { margin-top: 6px; }
 .panel .row .btn { flex: 1 1 0; padding: 4px 6px; }
@@ -179,6 +179,22 @@ tr.win td { color: var(--gold); font-weight: 700; }
   .game.acting .panel { max-height: 60vh; max-height: 60dvh; }
 }
 
+/* 突发事件、旁听竞猜、参谋、续局 */
+.evt { font-size: 14px; line-height: 1.45; } .evt b { display: inline-block; margin-right: 7px; padding: 0 7px; border-radius: 4px; background: var(--gold); color: #16130f; }
+.emo { font-size: 12px; line-height: 18px; padding: 0 6px; border-radius: 9px; background: var(--bg3); }
+.emo.annoyed { color: var(--against); } .emo.smug { color: var(--gold); } .emo.anxious { color: var(--s1); }
+.seat > * { pointer-events: none; }
+.seat.lead .st b { color: var(--gold); }
+.watch .row { margin-top: 0; } .watch p { margin-top: 4px; }
+.watch .bet-for:not(:disabled) { color: var(--for); } .watch .bet-against:not(:disabled) { color: var(--against); }
+.panel .advice { margin-top: 6px; padding: 7px 9px; border: 1px solid var(--gold); border-radius: 6px; font-size: 14px; line-height: 1.45; }
+.advice b { color: var(--gold); }
+.reads { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 3px 12px; margin-top: 4px; }
+.reads > div { display: flex; gap: 7px; align-items: center; font-size: 13px; } .reads .av { width: 22px; height: 22px; font-size: 13px; }
+.joinrow { display: flex; gap: 10px; align-items: center; text-align: left; } .joinrow .small { display: block; font-weight: 400; }
+.saved { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; margin: 0 0 20px; padding: 10px 12px; border: 1px solid var(--gold); border-radius: 6px; }
+.dlg .awards b { color: var(--gold); }
+
 /* 电脑：三栏 */
 @media (min-width: 900px) {
   .game { grid-template-columns: 250px minmax(0, 1fr) minmax(330px, 400px); grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
@@ -204,6 +220,7 @@ tr.win td { color: var(--gold); font-weight: 700; }
   .stream { padding: 10px 18px 18px; }
   .matrix { grid-area: matrix; display: block; border-left: 1px solid var(--line); border-top: 1px solid var(--line); background: var(--bg2); padding: 8px 12px; max-height: 260px; overflow-y: auto; }
   .matrix th, .matrix td { padding: 2px 4px; font-size: 13px; }
+  .panel.idle-watch .last { display: block; margin-top: 12px; }
   .panel, .panel.idle-watch { display: block; margin: 0 14px 12px; border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px; align-self: start; max-height: 100%; }
   .panel .act { position: static; margin: 6px 0 0; padding: 0; }
   .card { min-height: 62px; font-size: 15px; } .card b { font-size: 20px; }

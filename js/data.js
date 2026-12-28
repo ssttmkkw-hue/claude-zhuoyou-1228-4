@@ -34,7 +34,7 @@
   };
 
   const RULES = {
-    rounds: 10, startPrestige: 3, trackMin: -3, trackMax: 3,
+    rounds: 10, eventRounds: [3, 6, 8, 10], startPrestige: 3, trackMin: -3, trackMax: 3,
     moodBonus: 2, clashVol: 2, secondBonus: 1, queryHit: 2, queryMiss: -1, queriedLoss: -1
   };
 
@@ -45,6 +45,16 @@
     '疲惫': '没有任何加成'
   };
   const MOOD_ORDER = ['亢奋', '愤怒', '焦虑', '疲惫'];
+
+  // 突发事件：公开规则改动，提前一回合预告
+  const EVENTS = {
+    live: { name: '全城直播', desc: '站在获胜方的民望由 1 变为 2。', brief: '获胜方民望翻倍', line: '摄像机进场了。这一轮赢的人，全城都看得见。' },
+    mic: { name: '麦克风故障', desc: '强硬表态的声量由 6 降为 3，独自强硬的民望照给。', brief: '强硬声量降为 3', line: '主席台的麦克风坏了。今天嗓门大不管用。' },
+    amnesty: { name: '质询豁免', desc: '质询落空不再失去民望。', brief: '质询落空不扣分', line: '监察处开放日。问错人，也不用道歉。' },
+    purge: { name: '廉政风暴', desc: '被质询命中者失 2 民望，而不是 1。', brief: '被质询命中失 2', line: '廉政公署的人坐在后排，手里拿着小本子。' },
+    coalition: { name: '联合倡议', desc: '附议获胜的额外民望由 1 变为 2。', brief: '附议获胜额外 +2', line: '今天流行抱团，跟对人比说对话要紧。' },
+    grant: { name: '特别拨款', desc: '获胜方推动的那条国策轨多涨 1。', brief: '胜方国策轨多涨 1', line: '地球的拨款到账了。这一案，花起来格外大方。' }
+  };
 
   // [X, Y, 标题, 支持台词×2, 反对台词×2]
   const P = [
@@ -78,5 +88,5 @@
     hard: { name: '高手', temp: 0.25 }
   };
 
-  NS.data = { TRACKS, PARTIES, PERSONAS, CARD_ORDER, CARDS, RULES, MOODS, MOOD_ORDER, PROPOSALS, EMOTIONS, DIFFICULTY };
+  NS.data = { TRACKS, PARTIES, PERSONAS, CARD_ORDER, CARDS, RULES, MOODS, MOOD_ORDER, EVENTS, PROPOSALS, EMOTIONS, DIFFICULTY };
 })(typeof window !== 'undefined' ? window : globalThis);

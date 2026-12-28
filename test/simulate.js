@@ -35,6 +35,18 @@ eq(G.tracksAfter([2, -3, 0, 0, 0], p1, 'for'), [3, -3, 0, 0, 0], '轨道截断')
   s = [P('query', 'for', 1), P('data', 'against'), P('data', 'against'), P('joke', 'against'), P('rest')].reduce((a, x, i) => G.applyAction(a, Object.assign({ type: 'lock', seat: i }, x)), s);
   eq(s.prestige[0], 0, '民望下限'); eq(s.history[0].items[0].reduce((a, x) => a + x.delta, 0), 0, '下限分项'); eq(s.played[4], [], '休会收回手牌');
 }
+{ // 突发事件：每件都要真的改变结算
+  const E = (p, ev, mood = '疲惫') => G.settle(p, mood, true, ev);
+  const a = [P('strong', 'for'), P('data', 'against'), P('query', 'against', 3), P('please', 'for'), P('rest')];
+  eq(E(a, 'mic').vol[0], 3, '麦克风故障'); eq(E(a, 'mic').delta[0] >= 1, true, '独自强硬民望照给');
+  eq([E(a).delta[2], E(a, 'amnesty').delta[2]], [-1, 0], '质询豁免'); eq([E(a).delta[0], E(a, 'live').delta[0]], [3, 4], '全城直播');
+  const b = [P('strong', 'for'), P('query', 'against', 0), P('second', 'for', 3), P('data', 'against'), P('rest')];
+  eq([E(b).delta[0], E(b, 'purge').delta[0]], [0, -1], '廉政风暴'); eq([E(b).delta[2], E(b, 'coalition').delta[2]], [2, 3], '联合倡议');
+  eq([G.tracksAfter([0, 0, 0, 0, 0], p1, 'for', 'grant'), G.tracksAfter([0, 0, 0, 0, 0], p1, 'against', 'grant')], [[3, -1, 0, 0, 0], [-1, 2, 0, 0, 0]], '特别拨款');
+  const s = G.createGame({ seed: 'ev' }), n = s.events.filter(Boolean);
+  eq(s.events.map((e, i) => (e ? i + 1 : 0)).filter(Boolean), D.RULES.eventRounds, '事件回合'); eq(new Set(n).size, n.length, '事件不重复'); ok(n.every(e => D.EVENTS[e]));
+  ok(G.createGame({ seed: 'ev', options: { events: false } }).events.every(e => !e), '可关闭事件');
+}
 { // 非法行动
   const s = G.createGame({ seed: 'bad' }), t = s.turn;
   const before = JSON.stringify(s);
@@ -69,10 +81,15 @@ function checkTable(t) {
       const line = s.log.find(e => e.round === h.round && e.seat === i && e.data.type === 'speak').text, prev = s.history[n - 1], x = sp.target;
       if (sp.intent === 'callout') { ok(prev.speeches[x].stance !== prev.stance[x] && line.includes(G.STANCE[prev.speeches[x].stance]) && line.includes(G.STANCE[prev.stance[x]]), '识破属实'); }
       if (sp.intent === 'calloutCard') { const c = prev.speeches[x].claim; ok(c && c !== prev.plays[x].card, '宣称不符属实'); }
+      if (sp.intent === 'leader') {
+        const t = AI.totals(prev.prestige, prev.tracks), o = t.slice().sort((a, b) => b - a);
+        ok(t[x] === o[0] && o[0] - o[1] >= 2 && (!/\d/.test(line) || line.includes(o[0] - o[1] + '分')), '领先属实：' + line);
+      }
       if (sp.intent === 'remind') ok(line.includes(DLG.NUM[7 - played[x].length] + '张'), '张数属实：' + line);
     });
     h.plays.forEach((p, i) => { ok(!played[i].includes(p.card), '重复出牌'); if (p.card === 'rest') played[i] = []; else played[i].push(p.card); });
   });
+  const aw = G.awards(s); ok(aw.length >= 1 || res.winners.length > 1, '有奖项'); aw.forEach(a => ok(a.seats.length && a.seats.length <= 2 && a.text && !/undefined|NaN/.test(a.text), '奖项内容'));
   let last = '';
   s.log.filter(e => e.kind === 'say').forEach(e => {
     ok(!/[{}]|undefined|NaN/.test(e.text), '未替换槽位：' + e.text); ok(e.text !== last, '连续重复：' + e.text); last = e.text;
@@ -105,7 +122,7 @@ for (const d of ['easy', 'normal', 'hard']) eq(JSON.stringify(run({ seed: 'same'
     for (let me = 0; me < 5; me++) {
       if (s.phase === 'debate' ? s.turn !== me : s.locks[me]) continue;
       const x = JSON.parse(JSON.stringify(s)); // 只改 me 无权看到的信息
-      x.rngState ^= 12345; x.seed = 'other'; x.deck = x.deck.map((v, i) => (i > s.round ? 21 - v : v));
+      x.rngState ^= 12345; x.seed = 'other'; x.events = x.events.map((v, i) => (i > s.round ? null : v)); x.deck = x.deck.map((v, i) => (i > s.round ? 21 - v : v));
       x.locks = x.locks.map(l => (l ? P('rest') : l));
       x.log = x.log.filter(e => e.visibleTo === 'all' || e.visibleTo.includes(me));
       eq(JSON.stringify(G.viewFor(x, me)), JSON.stringify(G.viewFor(s, me)), 'viewFor 不泄密');
@@ -132,6 +149,27 @@ for (let g = 0; g < 20; g++) { // 中途随机接管与离席
     if (rng() < 0.1 && !G.isOver(t.state)) { const h = t.state.seats.findIndex(s => s.human); if (h >= 0) t.leaveSeat(h); else t.takeSeat(Math.floor(rng() * 5)); }
   }
   checkTable(t);
+}
+
+/* ---------- 续局：任意时刻存下流水，重放后状态与后续走向完全一致 ---------- */
+for (let g = 0; g < 12; g++) {
+  const rng = G.makeRng('rp' + g), opt = { seed: 'rp' + g, difficulty: ['easy', 'normal', 'hard'][g % 3], events: g % 4 !== 0 }, t = AI.createTable(opt);
+  const stop = 10 + Math.floor(rng() * 100); let n = 0, t2 = null;
+  const step = tb => { const x = tb.next(); if (x === 'human') tb.auto(tb.waitingSeat()); return x; };
+  while (step(t) !== 'over') {
+    n++;
+    if (n < stop && rng() < 0.1 && !G.isOver(t.state)) { const h = t.state.seats.findIndex(s => s.human); if (h >= 0) t.leaveSeat(h); else t.takeSeat(Math.floor(rng() * 5), 'kk'); }
+    if (n === stop) { t2 = AI.createTable(opt); t2.replay(JSON.parse(JSON.stringify(t.ops))); eq(JSON.stringify(t2.state), JSON.stringify(t.state), '重放一致'); }
+  }
+  if (t2) { while (step(t2) !== 'over'); eq(JSON.stringify(t2.state), JSON.stringify(t.state), '续局走向一致'); }
+}
+/* ---------- 参谋：不改变对局 ---------- */
+{
+  const seats = [{ name: 'kk', human: true }, {}, {}, {}, {}], go = ask => run({ seed: 'adv', seats }, (tb, me) => {
+    if (ask) { const a = tb.advise(me); eq(a.reads.length, 4); eq(a, tb.advise(me), '同一局面建议稳定'); ok(a.top.length >= 1 && a.top.every(x => G.handOf(tb.state.played[me]).includes(x.play.card)), '建议合法'); }
+    tb.auto(me);
+  });
+  eq(JSON.stringify(go(true).state), JSON.stringify(go(false).state), '问参谋不影响对局');
 }
 
 /* ---------- 高手对新手 ---------- */
