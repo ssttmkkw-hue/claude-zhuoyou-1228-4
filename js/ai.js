@@ -1,0 +1,440 @@
+/* 火星议会 · AI：公开信息建模、分层思考、人格，以及不碰 DOM 的牌桌调度 */
+(function (root) {
+  const NS = root.MarsCouncil = root.MarsCouncil || {};
+  const D = NS.data, G = NS.game, DLG = NS.dialogue;
+  const { PARTIES, PERSONAS, CARDS, CARD_ORDER, PROPOSALS, TRACKS, DIFFICULTY } = D;
+  const N = 5, SEATS = [0, 1, 2, 3, 4];
+
+  // 已打出 n 张时，对手选择休会的相对权重（公开可预期）
+  const REST_WEIGHT = [0.05, 0.12, 0.3, 0.7, 1.4, 3, 1];
+
+  // L2 不完全相信「对手都是 L1」：保留一部分 L0 可能性，避免想得比对手还多
+  const L2_MIX = 0.6;
+  const SAMPLES = { easy: 60, normal: 60, hard: 160 };
+
+  /* ---------- 记忆：只由公开历史更新 ---------- */
+  function createMemory(seat) {
+    return {
+      seat, seen: 0, consist: [0.65, 0.65, 0.65, 0.65, 0.65],
+      freq: SEATS.map(() => { const o = {}; CARD_ORDER.forEach(c => { o[c] = 1; }); return o; }),
+      emotion: 'calm', quiet: 0, calledRound: 0, plan: null
+    };
+  }
+  function speechKept(sp, play, stance) { // 言行是否一致；没有可核对的内容返回 null
+    if (!sp || sp.skipped) return null;
+    let n = 0, ok = 0;
+    if (sp.claim) { n++; if (sp.claim === play.card) ok++; }
+    if (sp.stance !== 'undecided' && stance) { n++; if (sp.stance === stance) ok++; }
+    return n ? ok / n : null;
+  }
+  function updateMemory(mem, view) {
+    for (; mem.seen < view.history.length; mem.seen++) {
+      const h = view.history[mem.seen];
+      for (let i = 0; i < N; i++) {
+        mem.freq[i][h.plays[i].card] += 1;
+        const k = speechKept(h.speeches[i], h.plays[i], h.stance[i]);
+        if (k !== null) mem.consist[i] = mem.consist[i] * 0.75 + k * 0.25;
+      }
+      // 情绪
+      const d = h.net[mem.seat], tot = totals(h.prestige, h.tracks), gap = Math.max.apply(null, tot) - tot[mem.seat];
+      if (d < 0) { mem.emotion = 'annoyed'; mem.quiet = 0; }
+      else if (d >= 2) { mem.emotion = 'smug'; mem.quiet = 0; }
+      else {
+        mem.quiet++;
+        if (mem.emotion === 'annoyed' && mem.quiet >= 2) mem.emotion = 'calm';
+        if (mem.emotion === 'smug' && mem.quiet >= 2) mem.emotion = 'calm';
+        if (mem.emotion === 'calm' && gap >= 6) mem.emotion = 'anxious';
+        else if (mem.emotion === 'anxious' && gap < 4) mem.emotion = 'calm';
+      }
+    }
+    if (mem.calledRound !== view.round && view.speeches.some(s => s && s.target === mem.seat && (s.intent === 'callout' || s.intent === 'calloutCard'))) {
+      mem.calledRound = view.round; mem.emotion = 'annoyed'; mem.quiet = 0;
+    }
+  }
+  function totals(prestige, tracks) { return SEATS.map(i => prestige[i] + G.platformOf(i, tracks)); }
+
+  /* ---------- 局面摘要 ---------- */
+  function buildContext(view, mem) {
+    const prop = PROPOSALS[view.proposal - 1];
+    const tFor = G.tracksAfter(view.tracks, prop, 'for'), tAg = G.tracksAfter(view.tracks, prop, 'against');
+    const left = view.rounds - view.round;
+    const ctx = {
+      view, mem, prop, mood: view.mood, left, cardValue: 0.25 * Math.min(left, 3),
+      hands: view.played.map(G.handOf), gainFor: [], gainAg: [], gap: []
+    };
+    for (let i = 0; i < N; i++) {
+      const now = G.platformOf(i, view.tracks);
+      ctx.gainFor[i] = G.platformOf(i, tFor) - now;
+      ctx.gainAg[i] = G.platformOf(i, tAg) - now;
+      ctx.gap[i] = ctx.gainFor[i] - ctx.gainAg[i];
+    }
+    ctx.l0 = SEATS.map(i => l0Model(ctx, i));
+    return ctx;
+  }
+
+  /* L0：手牌、舆情、历史频率 → 牌的概率；纲领差 → 立场概率；再按言行一致率修正 */
+  function l0Model(ctx, i) {
+    const { view, mem } = ctx, hand = ctx.hands[i], used = view.played[i].length, sp = view.speeches[i];
+    const w = hand.map(c => {
+      let v = mem.freq[i][c];
+      if (c === 'rest') return v * REST_WEIGHT[used] * (ctx.left === 0 ? 0.4 : 1);
+      if (G.moodVolume(c, view.mood) > CARDS[c].vol || (c === 'please' && view.mood === '亢奋')) v *= 1.5;
+      return v;
+    });
+    let sum = w.reduce((a, b) => a + b, 0);
+    if (sp && sp.claim) {
+      const k = hand.indexOf(sp.claim), h = mem.consist[i] * 0.6;
+      for (let j = 0; j < w.length; j++) w[j] = w[j] * (1 - h) + (j === k ? sum * h : 0);
+      sum = w.reduce((a, b) => a + b, 0);
+    }
+    let pf = 1 / (1 + Math.exp(-0.6 * ctx.gap[i]));
+    if (sp && !sp.skipped) {
+      const h = Math.min(0.95, Math.max(0.05, mem.consist[i]));
+      if (sp.stance === 'for') pf = pf * h / (pf * h + (1 - pf) * (1 - h));
+      else if (sp.stance === 'against') pf = pf * (1 - h) / (pf * (1 - h) + (1 - pf) * h);
+      else pf = pf * 0.85 + 0.075;
+    }
+    const others = SEATS.filter(j => j !== i);
+    const prey = others.filter(j => ctx.hands[j].includes('strong') || ctx.hands[j].includes('second'));
+    return { hand, p: w.map(x => x / sum), pf, others, prey: prey.length ? prey : others };
+  }
+  function sampleL0(m, rng) {
+    let r = rng(), k = 0;
+    while (k < m.p.length - 1 && (r -= m.p[k]) > 0) k++;
+    const card = m.hand[k];
+    if (card === 'rest') return { card, stance: null, target: null };
+    const stance = rng() < m.pf ? 'for' : 'against';
+    let target = null;
+    if (card === 'second') target = m.others[Math.floor(rng() * m.others.length)];
+    else if (card === 'query') target = m.prey[Math.floor(rng() * m.prey.length)];
+    return { card, stance, target };
+  }
+
+  /* ---------- 候选与估值 ---------- */
+  function candidates(ctx, seat) {
+    const out = [];
+    for (const card of ctx.hands[seat]) {
+      if (card === 'rest') { out.push({ card, stance: null, target: null }); continue; }
+      for (const stance of ['for', 'against']) {
+        if (CARDS[card].target) { for (const t of SEATS) if (t !== seat) out.push({ card, stance, target: t }); } else out.push({ card, stance, target: null });
+      }
+    }
+    return out;
+  }
+  function evaluate(ctx, seat, cands, sampler, n) {
+    const K = cands.length, sum = new Array(K).fill(0), sq = new Array(K).fill(0);
+    const pr = ctx.view.prestige[seat], h = ctx.hands[seat].length, V = ctx.cardValue;
+    const plays = [null, null, null, null, null];
+    for (let s = 0; s < n; s++) {
+      for (let j = 0; j < N; j++) if (j !== seat) plays[j] = sampler(j);
+      for (let k = 0; k < K; k++) {
+        plays[seat] = cands[k];
+        const r = G.settle(plays, ctx.mood, false);
+        let u = Math.max(-pr, r.delta[seat]);
+        if (r.outcome === 'for') u += ctx.gainFor[seat]; else if (r.outcome === 'against') u += ctx.gainAg[seat];
+        // 手牌价值：相对于「打出一张、其余留手」的基准，休会收回的每张牌都计入
+        if (cands[k].card === 'rest') u += (8 - h) * V;
+        sum[k] += u; sq[k] += u * u;
+      }
+    }
+    return cands.map((c, k) => {
+      const mean = sum[k] / n;
+      return { play: c, mean, sd: Math.sqrt(Math.max(0, sq[k] / n - mean * mean)) };
+    });
+  }
+  function solveL1(ctx, seat, rng, n) {
+    return evaluate(ctx, seat, candidates(ctx, seat), j => sampleL0(ctx.l0[j], rng), n);
+  }
+  /* L2：把每名对手当成 L1，各自用 12 组采样求最优应对，重复几次得到一小池可能行动 */
+  function solveL2(ctx, seat, rng, n) {
+    const pool = [];
+    for (let j = 0; j < N; j++) {
+      if (j === seat) continue;
+      const sp = ctx.view.speeches[j], h = ctx.mem.consist[j];
+      pool[j] = [];
+      for (let t = 0; t < 8; t++) {
+        const ev = solveL1(ctx, j, rng, 12);
+        let best = null, bs = -1e9;
+        const trust = rng() < h * 0.6;
+        for (const e of ev) {
+          let v = e.mean + rng() * 0.4;
+          if (sp && trust) { if (sp.claim === e.play.card) v += 3; if (sp.stance === e.play.stance) v += 0.6; }
+          if (v > bs) { bs = v; best = e.play; }
+        }
+        pool[j].push(best);
+      }
+    }
+    return evaluate(ctx, seat, candidates(ctx, seat), j => (rng() < L2_MIX ? sampleL0(ctx.l0[j], rng) : pool[j][Math.floor(rng() * pool[j].length)]), n);
+  }
+
+  function softmaxPick(list, temp, rng) {
+    const m = list.reduce((a, b) => a + b.score, 0) / list.length;
+    const sd = Math.sqrt(list.reduce((a, b) => a + (b.score - m) * (b.score - m), 0) / list.length) || 1;
+    const top = Math.max.apply(null, list.map(x => x.score));
+    const w = list.map(x => Math.exp((x.score - top) / sd / temp) * (x.weight || 1));
+    let r = rng() * w.reduce((a, b) => a + b, 0);
+    for (let i = 0; i < list.length; i++) { r -= w[i]; if (r <= 0) return list[i]; }
+    return list[list.length - 1];
+  }
+  const fmt = v => (Math.round(v * 100) / 100).toFixed(2).replace('-', '−');
+  function playLabel(p, names) {
+    return CARDS[p.card].name + (p.target !== null ? '→' + names[p.target] : '') + (p.stance ? '·' + G.STANCE[p.stance] : '');
+  }
+
+  // 情绪只轻微修正抽样权重（不超过 15%）
+  function moodWeight(emotion, card) {
+    if (emotion === 'annoyed' && (card === 'strong' || card === 'query')) return 1.12;
+    if (emotion === 'smug' && (card === 'strong' || card === 'joke')) return 1.1;
+    if (emotion === 'anxious' && (card === 'please' || card === 'data')) return 1.1;
+    return 1;
+  }
+
+  /* 打分：按人格调整后，每种牌只留最优写法，避免候选多的牌在抽样中占便宜 */
+  function rank(evals, mem, persona, speech) {
+    const best = {};
+    evals.forEach(e => {
+      let score = e.mean;
+      if (persona) {
+        score += persona.risk * e.sd * 0.5;
+        if (persona.fav === e.play.card) score += 0.3;
+      }
+      const plan = mem.plan;
+      if (speech && plan && plan.round === mem.round && !plan.lie) { // 说到做到的倾向
+        const h = 0.35 * (persona ? persona.honesty : 0.65);
+        if (speech.claim && speech.claim === e.play.card) score += h;
+        if (speech.stance === e.play.stance) score += h;
+      }
+      const item = { play: e.play, mean: e.mean, sd: e.sd, score, weight: moodWeight(mem.emotion, e.play.card) };
+      if (!best[e.play.card] || score > best[e.play.card].score) best[e.play.card] = item;
+    });
+    return Object.keys(best).map(k => best[k]).sort((a, b) => b.score - a.score);
+  }
+
+  /* ---------- 辩论 ---------- */
+  function decideSpeech(ctx, view, mem, persona, rng) {
+    const me = view.seat, names = view.seats.map(s => s.name);
+    const ranked = rank(solveL1(ctx, me, rng, 30), mem, persona, null);
+    const plan = ranked[0].play, gap = ctx.gap[me];
+    const truth = plan.stance || (gap > 0 ? 'for' : gap < 0 ? 'against' : 'undecided');
+    const honesty = persona ? persona.honesty : 0.7;
+    const honest = rng() < honesty;
+    const hand = ctx.hands[me];
+    const sp = { stance: truth, claim: null, target: null, intent: 'stance', slots: {} };
+    let why = '';
+    if (honest) {
+      if (plan.card === 'rest' && rng() < 0.6) { sp.claim = 'rest'; sp.intent = 'claimRest'; why = '准备休会，照实说'; }
+      else if (plan.card === 'strong' && rng() < 0.6) { sp.claim = 'strong'; sp.intent = 'bluff'; why = '真打算强硬，先喊出来吓退别人'; }
+      else if (plan.card !== 'strong' && plan.card !== 'rest' && rng() < 0.22) { sp.claim = plan.card; sp.intent = 'claim'; why = '公开计划，换取信任'; }
+      else {
+        const o = extraIntent(ctx, view, mem, persona, rng, truth);
+        if (o) { Object.assign(sp, o.sp); why = o.why; }
+        else why = truth === 'undecided' ? '两种结果对纲领没有差别' : gap === 0 ? '纲领无差别，按民望收益选边' : `诚实表态，争取附议（两种结果的纲领分相差 ${Math.abs(gap)}）`;
+      }
+    } else {
+      const canBluff = hand.includes('strong') && plan.card !== 'strong';
+      const r = rng();
+      if (canBluff && r < 0.55) { sp.claim = 'strong'; sp.intent = 'bluff'; why = `虚张声势：其实想打「${CARDS[plan.card].name}」`; }
+      else if (truth !== 'undecided' && r < 0.8) { sp.stance = truth === 'for' ? 'against' : 'for'; why = `说反话：真实立场是${G.STANCE[truth]}`; }
+      else { sp.stance = 'undecided'; why = '隐藏立场，不给别人线索'; }
+    }
+    mem.plan = { round: view.round, lie: !honest, card: plan.card, stance: plan.stance };
+    return {
+      action: { type: 'speak', seat: me, stance: sp.stance, claim: sp.claim, target: sp.target, intent: sp.intent },
+      say: sp,
+      reason: `${why}。`,
+      top: ranked.slice(0, 3).map(x => ({ label: playLabel(x.play, names), value: fmt(x.mean) })), level: 'L1'
+    };
+  }
+
+  /* 可以据实喊话的内容：全部来自公开记录 */
+  function facts(view, seat, ctx) {
+    const out = { callout: [], calloutCard: [], remind: [], appeal: [] };
+    const last = view.history[view.history.length - 1];
+    for (const t of SEATS) {
+      if (t === seat) continue;
+      if (last) {
+        const sp = last.speeches[t];
+        if (sp && !sp.skipped) {
+          if (sp.stance !== 'undecided' && last.stance[t] && sp.stance !== last.stance[t]) out.callout.push({ target: t, slots: { '旧话': G.STANCE[sp.stance], '实际': G.STANCE[last.stance[t]] } });
+          if (sp.claim && sp.claim !== last.plays[t].card) out.calloutCard.push({ target: t, slots: { '牌': CARDS[sp.claim].name, '实牌': CARDS[last.plays[t].card].name } });
+        }
+      }
+      const n = 7 - view.played[t].length;
+      if (n <= 3) out.remind.push({ target: t, slots: { '数字': DLG.NUM[n] } });
+      for (const stance of ['for', 'against']) {
+        const k = stance === 'for' ? ctx.prop.x : ctx.prop.y;
+        const wins = stance === 'for' ? ctx.gap[t] > 0 : ctx.gap[t] < 0;
+        if (PARTIES[t].coef[k] > 0 && wins && view.tracks[k] < D.RULES.trackMax) out.appeal.push({ target: t, stance, slots: { '轨': TRACKS[k], '立场': G.STANCE[stance] } });
+      }
+    }
+    return out;
+  }
+  function extraIntent(ctx, view, mem, persona, rng, truth) {
+    const f = facts(view, view.seat, ctx), id = persona ? persona.id : '';
+    const pick = a => a[Math.floor(rng() * a.length)];
+    const wrap = (intent, x, why) => ({ sp: { intent, target: x.target, slots: x.slots }, why });
+    const nm = i => view.seats[i].name;
+    if (f.callout.length && rng() < (id === 'xu' ? 0.6 : 0.35)) { const x = pick(f.callout); return wrap('callout', x, `${nm(x.target)}上回合言行不一，点出来降低其可信度`); }
+    if (f.calloutCard.length && rng() < (id === 'xu' ? 0.45 : 0.25)) { const x = pick(f.calloutCard); return wrap('calloutCard', x, `${nm(x.target)}上回合预告的牌与实际不符`); }
+    if (f.remind.length && rng() < (id === 'bai' ? 0.4 : 0.2)) { const x = pick(f.remind); return wrap('remind', x, `${nm(x.target)}手牌不多，提醒全场盯住`); }
+    const same = f.appeal.filter(a => a.stance === truth && (truth === 'for' ? ctx.gap[view.seat] > 0 : ctx.gap[view.seat] < 0));
+    if (same.length && rng() < (id === 'bai' ? 0.4 : 0.25)) { const x = pick(same); return wrap('appeal', x, `${nm(x.target)}与我利益一致，拉票`); }
+    return null;
+  }
+
+  /* ---------- 锁牌 ---------- */
+  function decideLock(ctx, view, mem, persona, rng) {
+    const me = view.seat, names = view.seats.map(s => s.name), diff = mem.difficulty || 'normal';
+    let level = 'L1';
+    if (diff === 'easy') level = rng() < 0.5 ? 'L0' : 'L1';
+    if (diff === 'hard') level = rng() < 0.7 ? 'L2' : 'L1';
+    const evals = level === 'L2' ? solveL2(ctx, me, rng, SAMPLES[diff]) : solveL1(ctx, me, rng, SAMPLES[diff]);
+    const ranked = rank(evals, mem, persona, view.speeches[me]);
+    let play;
+    if (level === 'L0') play = sampleL0(ctx.l0[me], rng);
+    else play = softmaxPick(ranked, DIFFICULTY[diff].temp, rng).play;
+    const e = evals.find(x => x.play.card === play.card && x.play.stance === play.stance && x.play.target === play.target);
+    let risk = null;
+    SEATS.forEach(j => {
+      if (j === me) return;
+      const k = ctx.l0[j].hand.indexOf('strong');
+      if (k >= 0 && (!risk || ctx.l0[j].p[k] > risk.p)) risk = { j, p: ctx.l0[j].p[k] };
+    });
+    const g = ctx.gap[me];
+    const parts = [
+      level === 'L0' ? `凭直觉打出「${CARDS[play.card].name}」` : `选「${CARDS[play.card].name}」，预期收益 ${fmt(e.mean)}`,
+      g > 0 ? `提案通过比否决多 ${g} 纲领分` : g < 0 ? `提案否决比通过多 ${-g} 纲领分` : '提案结果不影响纲领分'
+    ];
+    if (risk) parts.push(`估计 ${names[risk.j]} 有 ${Math.round(risk.p * 100)}% 会强硬`);
+    if (play.card === 'rest') parts.push(`可收回 ${8 - ctx.hands[me].length} 张牌`);
+    return {
+      action: { type: 'lock', seat: me, card: play.card, stance: play.stance, target: play.target },
+      say: null, reason: parts.join('；') + '。', level,
+      top: ranked.slice(0, 3).map(x => ({ label: playLabel(x.play, names), value: fmt(x.mean) }))
+    };
+  }
+
+  /* 统一入口：只接收 viewFor 的结果 */
+  function decide(view, memory, persona, rng) {
+    updateMemory(memory, view);
+    memory.round = view.round;
+    const ctx = buildContext(view, memory);
+    if (view.phase === 'debate') return decideSpeech(ctx, view, memory, persona, rng);
+    if (view.phase === 'lock') return decideLock(ctx, view, memory, persona, rng);
+    throw new Error('当前阶段不需要决策');
+  }
+
+  /* ---------- 牌桌：把引擎、五份独立记忆和对话串起来（不碰 DOM） ---------- */
+  function createTable(opts) {
+    const seed = String(opts.seed);
+    const t = {
+      seed, difficulty: opts.difficulty || 'normal', state: G.createGame({ seed, seats: opts.seats, options: { difficulty: opts.difficulty } }),
+      levels: opts.levels || null, thoughts: {}, silent: !!opts.silent
+    };
+    const minds = SEATS.map(i => {
+      const memory = createMemory(i);
+      memory.difficulty = (opts.levels && opts.levels[i]) || t.difficulty;
+      return { memory, rng: G.makeRng(`ai:${seed}:${i}`) };
+    });
+    const talk = G.makeRng('talk:' + seed), picker = DLG.createPicker(talk);
+    let interRound = 0, interAfter = -1, reviewRound = 0, queue = [];
+    const personaOf = i => { const id = t.state.seats[i].persona; return id ? PERSONAS[id] : null; };
+    const names = () => t.state.seats.map(s => s.name);
+    const act = a => { t.state = G.applyAction(t.state, a); };
+
+    function think(seat) {
+      const r = decide(G.viewFor(t.state, seat), minds[seat].memory, personaOf(seat), minds[seat].rng);
+      t.thoughts[`${t.state.round}:${t.state.phase}:${seat}`] = { reason: r.reason, top: r.top, level: r.level, emotion: minds[seat].memory.emotion };
+      return r;
+    }
+    function say(seat, sp, voice) {
+      const s = t.state, pid = voice !== undefined ? voice : s.seats[seat].persona;
+      const text = DLG.speechText(picker, seat, pid, minds[seat].memory.emotion, sp, PROPOSALS[s.deck[s.round - 1] - 1], names());
+      act({ type: 'speak', seat, stance: sp.stance, claim: sp.claim, target: sp.target, intent: sp.intent, text });
+    }
+    // 由同一套 AI 完成该座位的当前行动（也用于「替我决定」）
+    function auto(seat) {
+      const r = think(seat);
+      if (r.action.type === 'speak') say(seat, r.say); else act(r.action);
+      return r;
+    }
+    function chatter(seat, intent, slots) {
+      const pid = seat >= 0 ? t.state.seats[seat].persona : null;
+      act({ type: 'chatter', seat, text: picker.pick(seat, intent, pid, seat >= 0 ? minds[seat].memory.emotion : null, slots) });
+    }
+    function buildReactions() {
+      const h = t.state.history[t.state.history.length - 1], nm = names(), out = [];
+      const ai = i => !t.state.seats[i].human;
+      if (h.outcome === null) out.push([-1, 'shelve', {}]);
+      if (h.strong > 1) {
+        const pool = SEATS.filter(i => ai(i) && h.plays[i].card !== 'strong');
+        if (pool.length) out.push([pool[Math.floor(talk() * pool.length)], 'clash', { '数字': DLG.NUM[h.strong] }]);
+      }
+      const q = h.queries.filter(x => ai(x.from));
+      const hit = q.find(x => x.hit), miss = q.find(x => !x.hit);
+      if (hit) out.push([hit.from, 'hit', { '目标': nm[hit.to] }]);
+      else if (miss && talk() < 0.6) out.push([miss.from, 'miss', { '目标': nm[miss.to] }]);
+      if (h.top >= 0 && ai(h.top) && h.vol[h.top] === Math.max.apply(null, h.vol) && h.vol.filter(v => v === h.vol[h.top]).length === 1 && talk() < 0.35) out.push([h.top, 'win', {}]);
+      const solo = h.rest === 1 ? h.plays.findIndex(p => p.card === 'rest') : -1;
+      if (solo >= 0 && ai(solo) && talk() < 0.5) out.push([solo, 'solo', {}]);
+      return out.slice(0, 2);
+    }
+
+    /* 推进一步。返回 'over' | 'human' | 'ok' */
+    t.next = function () {
+      const s = t.state;
+      if (s.phase === 'over') return 'over';
+      if (s.phase === 'debate') {
+        if (interRound !== s.round) { // 每个发言阶段 25% 概率允许一次插话
+          interRound = s.round;
+          interAfter = talk() < 0.25 ? 1 + Math.floor(talk() * 4) : -1;
+        }
+        const spoken = s.speeches.filter(Boolean).length;
+        if (!t.silent && interAfter === spoken) {
+          interAfter = -1;
+          const prev = (s.turn + N - 1) % N;
+          const pool = SEATS.filter(i => i !== prev && i !== s.turn && !s.seats[i].human);
+          if (pool.length && !s.speeches[prev].skipped) {
+            chatter(pool[Math.floor(talk() * pool.length)], 'interject', { '目标': s.seats[prev].name });
+            return 'ok';
+          }
+        }
+        if (s.seats[s.turn].human) return 'human';
+        auto(s.turn);
+        return 'ok';
+      }
+      if (s.phase === 'lock') {
+        for (let k = 0; k < N; k++) {
+          const i = (s.chair + k) % N;
+          if (!s.locks[i] && !s.seats[i].human) { auto(i); return 'ok'; }
+        }
+        return 'human';
+      }
+      // review
+      if (reviewRound !== s.round) {
+        reviewRound = s.round;
+        SEATS.forEach(i => updateMemory(minds[i].memory, G.viewFor(s, i)));
+        queue = t.silent ? [] : buildReactions();
+      }
+      if (queue.length) { const q = queue.shift(); if (q[0] < 0 || !t.state.seats[q[0]].human) { chatter(q[0], q[1], q[2]); return 'ok'; } }
+      act({ type: 'next' });
+      return 'ok';
+    };
+    t.waitingSeat = function () { // 正在等哪位真人
+      const s = t.state;
+      if (s.phase === 'debate' && s.seats[s.turn].human) return s.turn;
+      if (s.phase === 'lock') { const i = s.seats.findIndex((x, k) => x.human && !s.locks[k]); if (i >= 0 && s.seats.every((x, k) => x.human || s.locks[k])) return i; }
+      return -1;
+    };
+    t.auto = auto;
+    t.act = act;
+    t.say = say;
+    t.factsFor = function (seat) { const v = G.viewFor(t.state, seat); return facts(v, seat, buildContext(v, minds[seat].memory)); };
+    t.takeSeat = function (seat, name) { act({ type: 'seat', seat, human: true, name: name || 'kk' }); };
+    t.leaveSeat = function (seat) { act({ type: 'seat', seat, human: false }); };
+    t.minds = minds;
+    return t;
+  }
+
+  NS.ai = { decide, createMemory, updateMemory, createTable, facts, totals };
+})(typeof window !== 'undefined' ? window : globalThis);
