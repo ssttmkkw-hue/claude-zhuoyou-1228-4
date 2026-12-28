@@ -68,7 +68,7 @@ const idByName = inv(Object.fromEntries(D.CARD_ORDER.map(c => [c, D.CARDS[c].nam
 function checkTable(t) {
   const s = t.state, res = G.isOver(s);
   ok(res && res.winners.length >= 1, '有胜负'); eq(s.history.length, 10, '10 回合');
-  const best = Math.max(...res.scores.map(x => x.total)); ok(res.winners.every(i => res.scores[i].total === best));
+  const best = Math.max(...res.scores.map(x => x.total)); res.scores.forEach((x, i) => { const hit = s.secrets && D.secretHit(s.secrets[i], s.tracks); eq(x.secret, hit ? D.RULES.secretPoints : 0, '密令计分'); eq(x.total, x.prestige + x.platform + x.secret, '总分构成'); }); ok(res.winners.every(i => res.scores[i].total === best));
   let pr = [3, 3, 3, 3, 3];
   s.history.forEach(h => {
     h.items.forEach((it, i) => eq(it.reduce((a, x) => a + x.delta, 0), h.prestige[i] - pr[i], '分项之和'));
@@ -85,6 +85,7 @@ function checkTable(t) {
         const t = AI.totals(prev.prestige, prev.tracks), o = t.slice().sort((a, b) => b - a);
         ok(t[x] === o[0] && o[0] - o[1] >= 2 && (!/\d/.test(line) || line.includes(o[0] - o[1] + '分')), '领先属实：' + line);
       }
+      if (sp.intent === 'suspect') ok(s.secrets && h.round >= 4 && D.SECRETS[x].some(y => line.includes(D.secretWish(y))), '猜密令只猜可能的四条：' + line);
       if (sp.intent === 'remind') ok(line.includes(DLG.NUM[7 - played[x].length] + '张'), '张数属实：' + line);
     });
     h.plays.forEach((p, i) => { ok(!played[i].includes(p.card), '重复出牌'); if (p.card === 'rest') played[i] = []; else played[i].push(p.card); });
@@ -123,6 +124,7 @@ for (const d of ['easy', 'normal', 'hard']) eq(JSON.stringify(run({ seed: 'same'
       if (s.phase === 'debate' ? s.turn !== me : s.locks[me]) continue;
       const x = JSON.parse(JSON.stringify(s)); // 只改 me 无权看到的信息
       x.rngState ^= 12345; x.seed = 'other'; x.events = x.events.map((v, i) => (i > s.round ? null : v)); x.deck = x.deck.map((v, i) => (i > s.round ? 21 - v : v));
+      x.secrets = x.secrets.map((v, i) => (i === me ? v : D.SECRETS[i].find(y => y !== v))); // 别人的密令换掉也不该有影响
       x.locks = x.locks.map(l => (l ? P('rest') : l));
       x.log = x.log.filter(e => e.visibleTo === 'all' || e.visibleTo.includes(me));
       eq(JSON.stringify(G.viewFor(x, me)), JSON.stringify(G.viewFor(s, me)), 'viewFor 不泄密');
@@ -153,7 +155,7 @@ for (let g = 0; g < 20; g++) { // 中途随机接管与离席
 
 /* ---------- 续局：任意时刻存下流水，重放后状态与后续走向完全一致 ---------- */
 for (let g = 0; g < 12; g++) {
-  const rng = G.makeRng('rp' + g), opt = { seed: 'rp' + g, difficulty: ['easy', 'normal', 'hard'][g % 3], events: g % 4 !== 0 }, t = AI.createTable(opt);
+  const rng = G.makeRng('rp' + g), opt = { seed: 'rp' + g, difficulty: ['easy', 'normal', 'hard'][g % 3], events: g % 4 !== 0, secrets: g % 5 !== 0 }, t = AI.createTable(opt);
   const stop = 10 + Math.floor(rng() * 100); let n = 0, t2 = null;
   const step = tb => { const x = tb.next(); if (x === 'human') tb.auto(tb.waitingSeat()); return x; };
   while (step(t) !== 'over') {
@@ -170,6 +172,28 @@ for (let g = 0; g < 12; g++) {
     tb.auto(me);
   });
   eq(JSON.stringify(go(true).state), JSON.stringify(go(false).state), '问参谋不影响对局');
+}
+
+/* ---------- 密令、推断、事后看 ---------- */
+{
+  D.SECRETS.forEach((a, i) => { eq(a.length, 4, '四种可能'); ok(a.every(x => D.PARTIES[i].coef[x.track] === 0), '密令避开自己的纲领'); });
+  eq([D.secretHit({ track: 1, high: true }, [0, 2, 0, 0, 0]), D.secretHit({ track: 1, high: true }, [0, 1, 0, 0, 0]), D.secretHit({ track: 1, high: false }, [0, -1, 0, 0, 0]), D.secretHit({ track: 1, high: false }, [0, 0, 0, 0, 0])], [true, false, true, false], '密令判定');
+  const a = G.createGame({ seed: 'sec' }), b = G.createGame({ seed: 'sec', options: { secrets: false } });
+  eq([a.deck, a.events, a.mood], [b.deck, b.events, b.mood], '开关密令不改变议程'); eq(b.secrets, null);
+  eq(G.viewFor(a, 2).mySecret, a.secrets[2]); eq(G.viewFor(a, 2).secrets, null, '看不到别人的密令'); eq([G.viewFor(a, -1).secrets, G.viewFor(a, -1).mySecret], [null, undefined], '旁听看不到密令');
+  for (let v = -3; v <= 3; v++) { const o = AI.outlook(0, v); eq([o.mean, o.high, o.low], [v, v >= 2 ? 1 : 0, v <= -1 ? 1 : 0], '终局展望边界'); const m = AI.outlook(9, v); ok(m.mean > -3 && m.mean < 3 && m.high > 0 && m.low > 0); }
+  let p = 0, n = 0;
+  for (let g = 0; g < 40; g++) {
+    const s = run({ seed: 'inf' + g, silent: true }).state, post = AI.readSecrets(s.history);
+    post.forEach((w, i) => { ok(Math.abs(w.reduce((x, y) => x + y, 0) - 1) < 1e-9, '概率和为 1'); p += w[D.SECRETS[i].indexOf(s.secrets[i])]; n++; });
+    const o = AI.winOdds(s.prestige, s.tracks, 0, s.history); ok(Math.abs(o.reduce((x, y) => x + y, 0) - 1) < 1e-9 && o.every(x => x >= 0));
+    for (let r = 1; r <= 10; r++) for (let i = 0; i < 5; i++) {
+      const h = G.hindsight(s, r, i), rec = s.history[r - 1];
+      eq(h.actual, rec.net[i] + G.platformOf(i, rec.tracks) - G.platformOf(i, rec.tracksBefore), '事后看：实际得分'); ok(h.gain >= 0 && (h.gain > 0) === (h.play !== rec.plays[i]));
+    }
+  }
+  ok(p / n > 0.33, '密令推断应明显好于瞎猜的 25%：' + p / n); console.log(`密令推断：给真实密令的平均概率 ${(p / n * 100).toFixed(1)}%（瞎猜 25%）`);
+  checkTable(run({ seed: 'nosec', secrets: false })); checkTable(run({ seed: 'plain', secrets: false, events: false }));
 }
 
 /* ---------- 高手对新手 ---------- */

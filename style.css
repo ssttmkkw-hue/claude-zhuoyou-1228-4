@@ -195,6 +195,19 @@ tr.win td { color: var(--gold); font-weight: 700; }
 .saved { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; margin: 0 0 20px; padding: 10px 12px; border: 1px solid var(--gold); border-radius: 6px; }
 .dlg .awards b { color: var(--gold); }
 
+/* 密令、事后看、分数走势 */
+.secret b { color: var(--gold); }
+.secrets { display: grid; gap: 5px; font-size: 14px; } .secrets > div { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.secrets .av { width: 26px; height: 26px; font-size: 14px; } .secrets .up { color: var(--gold); }
+.hind { margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--line); font-size: 14px; color: var(--gold); }
+.race { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px 14px; margin-top: 8px; }
+.race .cap { display: flex; gap: 6px; align-items: center; font-size: 14px; } .race .av { width: 22px; height: 22px; font-size: 13px; }
+.race svg { display: block; width: 100%; height: auto; margin: 3px 0; touch-action: pan-y; }
+.race polyline { fill: none; stroke-linejoin: round; stroke-linecap: round; } .race .other { stroke: #6c5d4e; stroke-width: 1; } .race .self { stroke: var(--cyan); stroke-width: 2; }
+.race .zero { stroke: var(--line); stroke-width: 1; } .race .dot { fill: var(--cyan); stroke: var(--bg2); stroke-width: 2; }
+.seat.shown .bd { animation: flip .35s ease-out; }
+@keyframes flip { from { transform: rotateX(90deg); } }
+
 /* 电脑：三栏 */
 @media (min-width: 900px) {
   .game { grid-template-columns: 250px minmax(0, 1fr) minmax(330px, 400px); grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;

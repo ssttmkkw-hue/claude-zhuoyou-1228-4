@@ -35,8 +35,19 @@
 
   const RULES = {
     rounds: 10, eventRounds: [3, 6, 8, 10], startPrestige: 3, trackMin: -3, trackMax: 3,
-    moodBonus: 2, clashVol: 2, secondBonus: 1, queryHit: 2, queryMiss: -1, queriedLoss: -1
+    moodBonus: 2, clashVol: 2, secondBonus: 1, queryHit: 2, queryMiss: -1, queriedLoss: -1,
+    secretPoints: 4, secretHigh: 2, secretLow: -1
   };
+
+  // 密令：每席暗中领一条，内容只会落在自己纲领不涉及的两条轨上，所以人人都只有四种可能
+  const SECRETS = PARTIES.map(p => {
+    const out = [];
+    p.coef.forEach((c, k) => { if (!c) out.push({ track: k, high: true }, { track: k, high: false }); });
+    return out;
+  });
+  const secretHit = (x, tracks) => (x.high ? tracks[x.track] >= RULES.secretHigh : tracks[x.track] <= RULES.secretLow);
+  const secretWish = x => `${x.high ? '抬高' : '压低'}${TRACKS[x.track]}`;
+  const secretText = x => `${TRACKS[x.track]}终值${x.high ? '不低于 +' + RULES.secretHigh : '不高于 −' + -RULES.secretLow}`;
 
   const MOODS = {
     '亢奋': '讨好民众的民望 +1 变为 +2',
@@ -88,5 +99,5 @@
     hard: { name: '高手', temp: 0.25 }
   };
 
-  NS.data = { TRACKS, PARTIES, PERSONAS, CARD_ORDER, CARDS, RULES, MOODS, MOOD_ORDER, EVENTS, PROPOSALS, EMOTIONS, DIFFICULTY };
+  NS.data = { TRACKS, PARTIES, PERSONAS, CARD_ORDER, CARDS, RULES, MOODS, MOOD_ORDER, EVENTS, SECRETS, secretHit, secretText, secretWish, PROPOSALS, EMOTIONS, DIFFICULTY };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -2,7 +2,7 @@
 (function (root) {
   const NS = root.MarsCouncil = root.MarsCouncil || {};
   const D = NS.data, G = NS.game, DLG = NS.dialogue;
-  const { PARTIES, PERSONAS, CARDS, CARD_ORDER, PROPOSALS, TRACKS, DIFFICULTY } = D;
+  const { PARTIES, PERSONAS, CARDS, CARD_ORDER, PROPOSALS, TRACKS, DIFFICULTY, SECRETS, RULES } = D;
   const N = 5, SEATS = [0, 1, 2, 3, 4];
 
   // 已打出 n 张时，对手选择休会的相对权重（公开可预期）
@@ -10,11 +10,12 @@
 
   // 可调参数，由新旧版本对战选出。l2mix：L2 不完全相信「对手都是 L1」，保留一部分 L0 可能性
   const TUNE = {
-    l2mix: 0.6, l2rate: 1,
+    l2mix: 0.25, l2rate: 1, l2n: 24, l2temp: 0.7, l2trust: 0.6, // L2 采样数、对手的失误程度、对其发言的采信程度
+    lean: 1.1, noise: 0.1, future: 1,                      // 立场对收益差的敏感度、随手乱投的比例、是否按终局期望估国策
     card: 0.15, horizon: 3,                               // 手里每张牌的未来价值，最多看几回合
     worth: { strong: 1, data: 1, joke: 1, please: 1, second: 1, query: 1, rest: 1 },
     tauBase: 0.5, tauRound: 2.4,                          // 胜率估计的不确定度：基数 + 系数×√剩余回合
-    oddsBase: 0.5, oddsRound: 2.8,                        // 界面显示的胜率，按实际对局校准
+    oddsBase: 0.5, oddsRound: 2.4,                        // 界面显示的胜率，按实际对局校准
     rival: 1                                              // 0 只看自己得分，1 完全按胜率
   };
   const SAMPLES = { easy: 60, normal: 80, hard: 200 };
@@ -67,10 +68,59 @@
   function totals(prestige, tracks) { return SEATS.map(i => prestige[i] + G.platformOf(i, tracks)); }
 
   // 估算各席胜率：总分差除以剩余不确定度，再做 softmax
-  function winOdds(prestige, tracks, left) {
-    const t = totals(prestige, tracks), tau = TUNE.oddsBase + TUNE.oddsRound * Math.sqrt(left), m = Math.max.apply(null, t);
+  // history 不为空时，把国策的终局展望和从公开投票推断的密令也算进去
+  function winOdds(prestige, tracks, left, history) {
+    const post = history ? readSecrets(history) : null;
+    const t = SEATS.map(i => prestige[i] + platformValue(i, tracks, left) + (post ? secretValue(i, post[i], tracks, left) : 0)), tau = TUNE.oddsBase + TUNE.oddsRound * Math.sqrt(left), m = Math.max.apply(null, t);
     const w = t.map(v => Math.exp((v - m) / tau)), s = w.reduce((a, b) => a + b, 0);
     return w.map(v => v / s);
+  }
+
+  /*
+   * 国策轨的终局展望：每回合一条轨有 1/5 概率当第一条、1/5 当第二条，胜负各半。
+   * OUTLOOK[剩余回合][当前值+3] = { mean, high, low }，high / low 是密令两种条件的达成概率。
+   */
+  const OUTLOOK = (function () {
+    const lo = RULES.trackMin, hi = RULES.trackMax, size = hi - lo + 1, out = [];
+    const at = (row, v) => row[Math.max(lo, Math.min(hi, v)) - lo];
+    out.push(Array.from({ length: size }, (_, i) => ({ mean: i + lo, high: i + lo >= RULES.secretHigh ? 1 : 0, low: i + lo <= RULES.secretLow ? 1 : 0 })));
+    for (let n = 1; n <= RULES.rounds; n++) {
+      const p = out[n - 1];
+      out.push(p.map((x, i) => {
+        const v = i + lo, o = {};
+        for (const k in x) o[k] = 0.6 * x[k] + 0.1 * (at(p, v + 2)[k] + at(p, v - 1)[k] + at(p, v - 1)[k] + at(p, v + 1)[k]);
+        return o;
+      }));
+    }
+    return out;
+  })();
+  const outlook = (left, v) => OUTLOOK[left][v - RULES.trackMin];
+  const secretValue = (i, w, tracks, left) => RULES.secretPoints * w.reduce((a, p, m) => a + (p ? p * secretOdds(SECRETS[i][m], tracks, left) : 0), 0);
+  const secretOdds = (x, tracks, left) => outlook(left, tracks[x.track])[x.high ? 'high' : 'low'];
+  function platformValue(i, tracks, left) { // 终局纲领分的期望
+    if (!TUNE.future) return G.platformOf(i, tracks);
+    let v = 0; for (let k = 0; k < N; k++) if (PARTIES[i].coef[k]) v += PARTIES[i].coef[k] * outlook(left, tracks[k]).mean;
+    return v;
+  }
+  const lean = gap => TUNE.noise / 2 + (1 - TUNE.noise) / (1 + Math.exp(-TUNE.lean * gap));
+
+  /* 从公开投票反推密令：每席四种可能，返回各自的概率（顺序同 SECRETS） */
+  function readSecrets(history) {
+    const post = SECRETS.map(a => a.map(() => 1 / a.length));
+    history.forEach(h => {
+      const prop = PROPOSALS[h.proposal - 1], left = RULES.rounds - h.round;
+      const a = G.tracksAfter(h.tracksBefore, prop, 'for', h.event), b = G.tracksAfter(h.tracksBefore, prop, 'against', h.event);
+      for (let i = 0; i < N; i++) {
+        const p = h.plays[i]; if (!p.stance || p.card === 'second') continue; // 休会没有立场，附议跟的是别人
+        const g = platformValue(i, a, left) - platformValue(i, b, left);
+        let sum = 0;
+        post[i] = post[i].map((w, m) => {
+          const x = SECRETS[i][m], f = lean(g + RULES.secretPoints * (secretOdds(x, a, left) - secretOdds(x, b, left)));
+          const v = w * (p.stance === 'for' ? f : 1 - f); sum += v; return v;
+        }).map(v => v / sum);
+      }
+    });
+    return post;
   }
 
   /* ---------- 局面摘要 ---------- */
@@ -81,14 +131,24 @@
     const ctx = {
       view, mem, prop, mood: view.mood, event: view.event, left, cardValue: TUNE.card * Math.min(left, TUNE.horizon),
       tau: TUNE.tauBase + TUNE.tauRound * Math.sqrt(left), base: [],
-      hands: view.played.map(G.handOf), gainFor: [], gainAg: [], gap: []
+      hands: view.played.map(G.handOf), gap: [],
+      val: [], gainFor: [], gainAg: [], lean: [], leans: [] // 含终局展望与密令的估值，只用于决策
     };
+    const post = view.useSecrets ? readSecrets(view.history) : null;
+    if (post && view.mySecret) post[view.seat] = SECRETS[view.seat].map(x => (x.track === view.mySecret.track && x.high === view.mySecret.high ? 1 : 0));
+    ctx.post = post;
     for (let i = 0; i < N; i++) {
       const now = G.platformOf(i, view.tracks);
       ctx.base[i] = view.prestige[i] + now;
-      ctx.gainFor[i] = G.platformOf(i, tFor) - now;
-      ctx.gainAg[i] = G.platformOf(i, tAg) - now;
-      ctx.gap[i] = ctx.gainFor[i] - ctx.gainAg[i];
+      ctx.gap[i] = G.platformOf(i, tFor) - G.platformOf(i, tAg);
+      const worth = t => platformValue(i, t, left) + (post ? secretValue(i, post[i], t, left) : 0);
+      const v0 = worth(view.tracks);
+      ctx.val[i] = view.prestige[i] + v0;
+      ctx.gainFor[i] = worth(tFor) - v0;
+      ctx.gainAg[i] = worth(tAg) - v0;
+      ctx.lean[i] = ctx.gainFor[i] - ctx.gainAg[i];
+      const g = platformValue(i, tFor, left) - platformValue(i, tAg, left);
+      ctx.leans[i] = post ? SECRETS[i].map((x, m) => [post[i][m], g + RULES.secretPoints * (secretOdds(x, tFor, left) - secretOdds(x, tAg, left))]) : [[1, g]];
     }
     ctx.l0 = SEATS.map(i => l0Model(ctx, i));
     return ctx;
@@ -110,7 +170,7 @@
       for (let j = 0; j < w.length; j++) w[j] = w[j] * (1 - h) + (j === k ? sum * h : 0);
       sum = w.reduce((a, b) => a + b, 0);
     }
-    let pf = 1 / (1 + Math.exp(-0.6 * ctx.gap[i]));
+    let pf = ctx.leans[i].reduce((a, x) => a + x[0] * lean(x[1]), 0);
     if (sp && !sp.skipped) {
       const h = Math.min(0.95, Math.max(0.05, mem.consist[i]));
       if (sp.stance === 'for') pf = pf * h / (pf * h + (1 - pf) * (1 - h));
@@ -157,7 +217,7 @@
     const back = V * ctx.view.played[seat].reduce((a, c) => a + W[c], 0);
     const future = cands.map(c => (c.card === 'rest' ? back : -V * W[c.card]));
     const share = t => { let s = 0; for (let j = 0; j < N; j++) s += Math.exp((t[j] - t[seat]) / tau); return 1 / s; };
-    const p0 = Math.min(0.9, Math.max(0.05, share(ctx.base))), unit = tau / (p0 * (1 - p0));
+    const p0 = Math.min(0.9, Math.max(0.05, share(ctx.val))), unit = tau / (p0 * (1 - p0));
     const plays = [null, null, null, null, null];
     for (let s = 0; s < n; s++) {
       for (let j = 0; j < N; j++) if (j !== seat) plays[j] = sampler(j);
@@ -166,7 +226,7 @@
         const r = G.settle(plays, ctx.mood, false, ctx.event), pf = r.outcome === 'for' ? ctx.gainFor : r.outcome === 'against' ? ctx.gainAg : null;
         const u = Math.max(-pr[seat], r.delta[seat]) + (pf ? pf[seat] : 0) + future[k];
         if (rival) {
-          for (let j = 0; j < N; j++) tot[j] = ctx.base[j] + Math.max(-pr[j], r.delta[j]) + (pf ? pf[j] : 0);
+          for (let j = 0; j < N; j++) tot[j] = ctx.val[j] + Math.max(-pr[j], r.delta[j]) + (pf ? pf[j] : 0);
           tot[seat] += future[k];
           win[k] += share(tot);
         }
@@ -181,33 +241,35 @@
   function solveL1(ctx, seat, rng, n, rival) {
     return evaluate(ctx, seat, candidates(ctx, seat), j => sampleL0(ctx.l0[j], rng), n, rival);
   }
-  /* L2：把每名对手当成 L1，各自用 12 组采样求最优应对，重复几次得到一小池可能行动 */
+  /*
+   * L2：把每名对手也当成会推演胜率的 L1，算出他对每种出法的偏好，
+   * 按「越好越可能、但会失误」折成概率（量化应答），再结合他说过的话。
+   */
+  function replyModel(ctx, j, rng) {
+    const best = {}, sp = ctx.view.speeches[j], h = ctx.mem.consist[j] * TUNE.l2trust;
+    solveL1(ctx, j, rng, TUNE.l2n, true).forEach(e => {
+      let v = e.util;
+      if (sp && !sp.skipped && sp.stance === e.play.stance) v += h;
+      const b = best[e.play.card] || (best[e.play.card] = []); b.push({ play: e.play, score: v });
+    });
+    const list = Object.keys(best).map(c => best[c].sort((a, b) => b.score - a.score)[0]);
+    const w = softWeights(list, TUNE.l2temp), sum = w.reduce((a, b) => a + b, 0), k = sp && sp.claim ? list.findIndex(x => x.play.card === sp.claim) : -1;
+    return { list, p: w.map((x, i) => (k < 0 ? x / sum : (x / sum) * (1 - h) + (i === k ? h : 0))) };
+  }
   function solveL2(ctx, seat, rng, n) {
-    const pool = [];
-    for (let j = 0; j < N; j++) {
-      if (j === seat) continue;
-      const sp = ctx.view.speeches[j], h = ctx.mem.consist[j];
-      pool[j] = [];
-      for (let t = 0; t < 8; t++) {
-        const ev = solveL1(ctx, j, rng, 12);
-        let best = null, bs = -1e9;
-        const trust = rng() < h * 0.6;
-        for (const e of ev) {
-          let v = e.mean + rng() * 0.4;
-          if (sp && trust) { if (sp.claim === e.play.card) v += 3; if (sp.stance === e.play.stance) v += 0.6; }
-          if (v > bs) { bs = v; best = e.play; }
-        }
-        pool[j].push(best);
-      }
-    }
-    return evaluate(ctx, seat, candidates(ctx, seat), j => (rng() < TUNE.l2mix ? sampleL0(ctx.l0[j], rng) : pool[j][Math.floor(rng() * pool[j].length)]), n, true);
+    const model = SEATS.map(j => (j === seat ? null : replyModel(ctx, j, rng)));
+    const draw = m => { let r = rng(), k = 0; while (k < m.p.length - 1 && (r -= m.p[k]) > 0) k++; return m.list[k].play; };
+    return evaluate(ctx, seat, candidates(ctx, seat), j => (rng() < TUNE.l2mix ? sampleL0(ctx.l0[j], rng) : draw(model[j])), n, true);
   }
 
-  function softmaxPick(list, temp, rng) {
+  function softWeights(list, temp) {
     const m = list.reduce((a, b) => a + b.score, 0) / list.length;
     const sd = Math.sqrt(list.reduce((a, b) => a + (b.score - m) * (b.score - m), 0) / list.length) || 1;
     const top = Math.max.apply(null, list.map(x => x.score));
-    const w = list.map(x => Math.exp((x.score - top) / sd / temp) * (x.weight || 1));
+    return list.map(x => Math.exp((x.score - top) / sd / temp) * (x.weight || 1));
+  }
+  function softmaxPick(list, temp, rng) {
+    const w = softWeights(list, temp);
     let r = rng() * w.reduce((a, b) => a + b, 0);
     for (let i = 0; i < list.length; i++) { r -= w[i]; if (r <= 0) return list[i]; }
     return list[list.length - 1];
@@ -250,8 +312,8 @@
   function decideSpeech(ctx, view, mem, persona, rng) {
     const me = view.seat, names = view.seats.map(s => s.name);
     const ranked = rank(solveL1(ctx, me, rng, 30, mem.difficulty !== 'easy'), mem, persona, null);
-    const plan = ranked[0].play, gap = ctx.gap[me];
-    const truth = plan.stance || (gap > 0 ? 'for' : gap < 0 ? 'against' : 'undecided');
+    const plan = ranked[0].play, gap = ctx.gap[me], want = ctx.lean[me];
+    const truth = plan.stance || (want > 0.1 ? 'for' : want < -0.1 ? 'against' : 'undecided');
     const honesty = persona ? persona.honesty : 0.7;
     const honest = rng() < honesty;
     const hand = ctx.hands[me];
@@ -264,7 +326,7 @@
       else {
         const o = extraIntent(ctx, view, mem, persona, rng, truth);
         if (o) { Object.assign(sp, o.sp); why = o.why; }
-        else why = truth === 'undecided' ? '两种结果对纲领没有差别' : gap === 0 ? '纲领无差别，按民望收益选边' : `诚实表态，争取附议（两种结果的纲领分相差 ${Math.abs(gap)}）`;
+        else why = truth === 'undecided' ? '两种结果对我差不多' : gap && (gap > 0) !== (truth === 'for') ? '纲领上吃亏，但为了密令或民望仍选这边' : gap === 0 ? '纲领无差别，按民望收益选边' : `诚实表态，争取附议（两种结果的纲领分相差 ${Math.abs(gap)}）`;
       }
     } else {
       const canBluff = hand.includes('strong') && plan.card !== 'strong';
@@ -284,7 +346,7 @@
 
   /* 可以据实喊话的内容：全部来自公开记录 */
   function facts(view, seat, ctx) {
-    const out = { callout: [], calloutCard: [], remind: [], appeal: [], leader: [] };
+    const out = { callout: [], calloutCard: [], remind: [], appeal: [], leader: [], suspect: [] };
     if (view.round >= 4) {
       const order = SEATS.slice().sort((a, b) => ctx.base[b] - ctx.base[a]), d = ctx.base[order[0]] - ctx.base[order[1]];
       if (order[0] !== seat && d >= 2) out.leader.push({ target: order[0], slots: { '数字': d } });
@@ -300,6 +362,10 @@
         }
       }
       const n = 7 - view.played[t].length;
+      if (ctx.post && view.round >= 4) { // 猜测，不是事实：只在公开投票的指向足够明显时才说
+        const p = Math.max.apply(null, ctx.post[t]);
+        if (p >= 0.6) out.suspect.push({ target: t, p, slots: { '密令': D.secretWish(SECRETS[t][ctx.post[t].indexOf(p)]) } });
+      }
       if (n <= 3) out.remind.push({ target: t, slots: { '数字': DLG.NUM[n] } });
       for (const stance of ['for', 'against']) {
         const k = stance === 'for' ? ctx.prop.x : ctx.prop.y;
@@ -315,6 +381,7 @@
     const wrap = (intent, x, why) => ({ sp: { intent, target: x.target, slots: x.slots }, why });
     const nm = i => view.seats[i].name;
     if (f.leader.length && rng() < 0.3) { const x = f.leader[0]; return wrap('leader', x, `${nm(x.target)}领先 ${x.slots['数字']} 分，号召全场拦截`); }
+    if (f.suspect.length && rng() < (id === 'xu' ? 0.3 : 0.18)) { const x = pick(f.suspect); return wrap('suspect', x, `从投票看，${nm(x.target)}有 ${Math.round(x.p * 100)}% 可能暗中想${x.slots['密令']}`); }
     if (f.callout.length && rng() < (id === 'xu' ? 0.6 : 0.35)) { const x = pick(f.callout); return wrap('callout', x, `${nm(x.target)}上回合言行不一，点出来降低其可信度`); }
     if (f.calloutCard.length && rng() < (id === 'xu' ? 0.45 : 0.25)) { const x = pick(f.calloutCard); return wrap('calloutCard', x, `${nm(x.target)}上回合预告的牌与实际不符`); }
     if (f.remind.length && rng() < (id === 'bai' ? 0.4 : 0.2)) { const x = pick(f.remind); return wrap('remind', x, `${nm(x.target)}手牌不多，提醒全场盯住`); }
@@ -350,6 +417,7 @@
       const boss = SEATS.filter(j => j !== me).sort((a, b) => ctx.base[b] - ctx.base[a])[0];
       parts.push(ctx.base[boss] > ctx.base[me] ? `少拿 ${fmt(greedy - e.mean)} 分，换取压制领先的 ${names[boss]}` : `少拿 ${fmt(greedy - e.mean)} 分，优先守住对 ${names[boss]} 的优势`);
     }
+    const sec = view.mySecret; if (sec && play.stance && (sec.track === ctx.prop.x || sec.track === ctx.prop.y)) parts.push(`密令要${D.secretWish(sec)}，${((sec.track === ctx.prop.x) === (play.stance === 'for')) === sec.high ? '这一票顺着它' : '这一票先顾别处'}`);
     if (risk) parts.push(`估计 ${names[risk.j]} 有 ${Math.round(risk.p * 100)}% 会强硬`);
     if (play.card === 'rest') parts.push(`可收回 ${8 - ctx.hands[me].length} 张牌`);
     return {
@@ -369,8 +437,9 @@
     return {
       top: ranked.slice(0, 3).map(x => ({ play: x.play, label: playLabel(x.play, names), value: fmt(x.mean) })),
       reads: SEATS.filter(j => j !== me).map(j => {
-        const m = ctx.l0[j], o = m.hand.map((c, k) => ({ card: c, p: m.p[k] })).sort((a, b) => b.p - a.p);
-        return { seat: j, cards: o.slice(0, 2), pf: m.pf, trust: mem.consist[j] };
+        const m = ctx.l0[j], q = replyModel(ctx, j, rng), o = q.list.map((x, k) => ({ card: x.play.card, p: 0.75 * q.p[k] + 0.25 * m.p[m.hand.indexOf(x.play.card)] })).sort((a, b) => b.p - a.p);
+        const g = ctx.post ? Math.max.apply(null, ctx.post[j]) : 0;
+        return { secret: g ? { p: g, wish: D.secretWish(SECRETS[j][ctx.post[j].indexOf(g)]) } : null, seat: j, cards: o.slice(0, 2), pf: m.pf, trust: mem.consist[j] };
       })
     };
   }
@@ -389,7 +458,7 @@
   function createTable(opts) {
     const seed = String(opts.seed);
     const t = {
-      seed, difficulty: opts.difficulty || 'normal', state: G.createGame({ seed, seats: opts.seats, options: { difficulty: opts.difficulty, events: opts.events !== false } }),
+      seed, difficulty: opts.difficulty || 'normal', state: G.createGame({ seed, seats: opts.seats, options: { difficulty: opts.difficulty, events: opts.events !== false, secrets: opts.secrets !== false } }),
       levels: opts.levels || null, thoughts: {}, silent: !!opts.silent, ops: []
     };
     const minds = SEATS.map(i => {
@@ -518,5 +587,5 @@
     return t;
   }
 
-  NS.ai = { TUNE, winOdds, decide, createMemory, updateMemory, createTable, facts, totals };
+  NS.ai = { TUNE, winOdds, decide, createMemory, updateMemory, createTable, facts, totals, readSecrets, outlook, _: { buildContext, replyModel } };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -1,7 +1,7 @@
 /* 火星议会 · 规则引擎（不碰 DOM、不碰 AI） */
 (function (root) {
   const NS = root.MarsCouncil = root.MarsCouncil || {};
-  const { TRACKS, PARTIES, CARDS, CARD_ORDER, RULES, MOOD_ORDER, EVENTS, PROPOSALS } = NS.data;
+  const { TRACKS, PARTIES, CARDS, CARD_ORDER, RULES, MOOD_ORDER, EVENTS, PROPOSALS, SECRETS, secretHit, secretText } = NS.data;
   const N = 5;
   const STANCE = { for: '支持', against: '反对', undecided: '未定' };
 
@@ -159,8 +159,12 @@
       seed: String(seed), rngState: hashSeed('engine:' + seed), seats, options: Object.assign({}, opts.options),
       round: 0, phase: 'debate', turn: 0, chair: 0, firstChair: 0, mood: null, event: null, events: [], deck: [],
       tracks: [0, 0, 0, 0, 0], prestige: new Array(N).fill(RULES.startPrestige),
-      played: [[], [], [], [], []], speeches: [], locks: [], history: [], log: [], result: null
+      played: [[], [], [], [], []], speeches: [], locks: [], history: [], log: [], result: null, secrets: null
     };
+    if (s.options.secrets !== false) { // 独立随机流：开关密令不改变议程
+      const sr = makeRng('secret:' + seed);
+      s.secrets = SECRETS.map(a => a[Math.floor(sr() * a.length)]);
+    }
     const ids = PROPOSALS.map(p => p.id);
     for (let i = ids.length - 1; i > 0; i--) {
       const j = Math.floor(roll(s) * (i + 1));
@@ -352,13 +356,14 @@
   }
 
   function finish(s) {
-    const scores = s.prestige.map((pr, i) => { const pl = platformOf(i, s.tracks); return { seat: i, prestige: pr, platform: pl, total: pr + pl }; });
+    const scores = s.prestige.map((pr, i) => { const pl = platformOf(i, s.tracks), se = s.secrets && secretHit(s.secrets[i], s.tracks) ? RULES.secretPoints : 0; return { seat: i, prestige: pr, platform: pl, secret: se, total: pr + pl + se }; });
     const cmp = (a, b) => b.total - a.total || b.platform - a.platform || b.prestige - a.prestige;
     const ranked = scores.slice().sort(cmp);
     const winners = ranked.filter(x => cmp(x, ranked[0]) === 0).map(x => x.seat);
     const tie = ranked.filter(x => x.total === ranked[0].total).length > 1;
     const reason = `${winners.map(i => nm(s, i)).join('、')} 以总分 ${ranked[0].total} ${winners.length > 1 ? '并列获胜' : tie ? '平分后按纲领分、民望决出胜者' : '获胜'}`;
     s.phase = 'over'; s.turn = null;
+    if (s.secrets) push(s, 'result', -1, '密令揭晓：' + s.secrets.map((x, i) => `${nm(s, i)}「${secretText(x)}」${scores[i].secret ? '达成 +' + scores[i].secret : '未达成'}`).join('；') + '。', { type: 'secrets', secrets: s.secrets, got: scores.map(x => x.secret) });
     s.result = { winners, scores, ranking: ranked.map(x => x.seat), reason };
     push(s, 'system', -1, `议会闭幕。${reason}。`, { type: 'over' });
   }
@@ -390,7 +395,8 @@
     if (s.result && s.result.winners.length === 1) {
       const w = s.result.winners[0]; let k = lead.length;
       while (k > 0 && lead[k - 1] === w) k--;
-      if (k === lead.length) out.push({ title: '压哨胜出', seats: [w], text: '总分打平，靠同分规则拿下' });
+      if (k === lead.length && s.result.scores[w].secret && lead[k - 1] >= 0) out.push({ title: '密令翻盘', seats: [w], text: `明面上落后，亮出密令加 ${s.result.scores[w].secret} 分反超` });
+      else if (k === lead.length) out.push({ title: '压哨胜出', seats: [w], text: s.result.scores[w].secret ? '明面上并列，靠密令胜出' : '总分打平，靠同分规则拿下' });
       else if (k >= 7) out.push({ title: '后来居上', seats: [w], text: k === lead.length - 1 ? '最后一回合才反超' : `第 ${k + 1} 回合才反超，一直领先到闭幕` });
       else out.push({ title: '一路领跑', seats: [w], text: `从第 ${k + 1} 回合起再没让出头名` });
     }
@@ -401,6 +407,28 @@
     best('最佳演员', c.lie, 3, n => `${n} 个回合说一套做一套`);
     best('一诺千金', c.said.map((n, i) => (n >= 5 && c.lie[i] === 0 ? n : 0)), 5, n => `${n} 次表态全部兑现`);
     return out;
+  }
+
+  /*
+   * 事后看：别人出牌不变时，这一席换哪种出法本回合得分最高（民望 + 纲领分，不计密令和留牌）。
+   * gain 为 0 表示已经没有更好的出法。
+   */
+  function hindsight(s, round, seat) {
+    const h = s.history[round - 1], used = [], p = PROPOSALS[h.proposal - 1];
+    const had = round > 1 ? s.history[round - 2].prestige[seat] : RULES.startPrestige;
+    for (let k = 0; k < round - 1; k++) { const c = s.history[k].plays[seat].card; if (c === 'rest') used.length = 0; else used.push(c); }
+    const score = play => {
+      const plays = h.plays.slice(); plays[seat] = play;
+      const r = settle(plays, h.mood, false, h.event);
+      return Math.max(-had, r.delta[seat]) + platformOf(seat, tracksAfter(h.tracksBefore, p, r.outcome, h.event)) - platformOf(seat, h.tracksBefore);
+    };
+    const actual = score(h.plays[seat]); let best = h.plays[seat], top = actual;
+    for (const card of handOf(used)) for (const stance of card === 'rest' ? [null] : ['for', 'against']) for (let t = 0; t < (CARDS[card].target ? N : 1); t++) {
+      if (CARDS[card].target && t === seat) continue;
+      const play = { card, stance, target: CARDS[card].target ? t : null }, v = score(play);
+      if (v > top) { top = v; best = play; }
+    }
+    return { play: best, actual, gain: top - actual };
   }
 
   function isOver(s) { return s.phase === 'over' ? s.result : null; }
@@ -418,13 +446,15 @@
       log: s.log.filter(e => god || e.visibleTo === 'all' || e.visibleTo.includes(seat)),
       result: s.result
     };
-    if (seat >= 0) v.myLock = s.locks[seat];
+    v.useSecrets = !!s.secrets;
+    v.secrets = s.phase === 'over' || god ? s.secrets : null;
+    if (seat >= 0) { v.myLock = s.locks[seat]; v.mySecret = s.secrets ? s.secrets[seat] : null; }
     if (god) { v.locks = s.locks; v.deck = s.deck; v.events = s.events; }
     return v;
   }
 
   NS.game = {
-    createGame, legalActions, applyAction, viewFor, isOver, awards,
+    createGame, legalActions, applyAction, viewFor, isOver, awards, hindsight,
     settle, handOf, platformOf, tracksAfter, trackShift, moodVolume, makeRng, sign, STANCE
   };
 })(typeof window !== 'undefined' ? window : globalThis);
