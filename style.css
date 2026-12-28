@@ -208,6 +208,11 @@ tr.win td { color: var(--gold); font-weight: 700; }
 .seat.shown .bd { animation: flip .35s ease-out; }
 @keyframes flip { from { transform: rotateX(90deg); } }
 
+/* 军令状、席位得分变化 */
+.panel .vow { width: 100%; margin-top: 6px; border-style: dashed; border-color: var(--gold); color: var(--gold); }
+.panel .vow[aria-pressed=true] { background: var(--gold); border-style: solid; color: #16130f; }
+.seat .delta { font-style: normal; font-weight: 700; color: var(--dim); } .seat .delta.up { color: var(--for); } .seat .delta.down { color: var(--against); }
+
 /* 电脑：三栏 */
 @media (min-width: 900px) {
   .game { grid-template-columns: 250px minmax(0, 1fr) minmax(330px, 400px); grid-template-rows: auto auto auto minmax(0, 1fr) auto auto;
@@ -235,9 +240,19 @@ tr.win td { color: var(--gold); font-weight: 700; }
   .matrix th, .matrix td { padding: 2px 4px; font-size: 13px; }
   .panel.idle-watch .last { display: block; margin-top: 12px; }
   .panel, .panel.idle-watch { display: block; margin: 0 14px 12px; border: 1px solid var(--line); border-radius: 6px; padding: 12px 16px; align-self: start; max-height: 100%; }
-  .panel .act { position: static; margin: 6px 0 0; padding: 0; }
+  .panel .act { bottom: -12px; margin: 6px -16px -12px; padding: 6px 16px 12px; }
   .card { min-height: 62px; font-size: 15px; } .card b { font-size: 20px; }
   .controls { justify-content: center; gap: 8px; padding: 8px; }
   .controls .btn, .controls select { flex: 0 0 112px; font-size: 16px; }
+}
+/* 矮屏笔记本：压扁席位，让操作区一屏放得下 */
+@media (min-width: 900px) and (max-height: 860px) {
+  .council { padding-top: 8px; }
+  .seat { padding: 5px 4px; gap: 0; border-radius: 26px 26px 8px 8px; } .seat .av { width: 34px; height: 34px; font-size: 17px; }
+  .seat .pt { display: none; } .seat .nm { font-size: 16px; } .seat .wide { font-size: 13px; }
+  .seat:nth-child(1), .seat:nth-child(5) { margin-top: 24px; } .seat:nth-child(2), .seat:nth-child(4) { margin-top: 8px; }
+  .prop { margin: 8px 14px; padding: 8px 16px; } .prop h2 { font-size: 19px; } .prop .eff { margin: 0; }
+  .panel, .panel.idle-watch { padding: 8px 14px; margin-bottom: 8px; } .panel .act { bottom: -8px; margin: 6px -14px -8px; padding: 6px 14px 8px; }
+  .card { min-height: 52px; } .top { padding: 5px 20px; } .controls { padding: 5px 8px; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

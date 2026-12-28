@@ -2,7 +2,7 @@
 (function (root) {
   const NS = root.MarsCouncil = root.MarsCouncil || {};
   const { TRACKS, PARTIES, CARDS, CARD_ORDER, RULES, MOOD_ORDER, EVENTS, PROPOSALS, SECRETS, secretHit, secretText } = NS.data;
-  const N = 5;
+  const N = 5, SEAT_IDS = [0, 1, 2, 3, 4];
   const STANCE = { for: '支持', against: '反对', undecided: '未定' };
 
   /* ---------- 随机 ---------- */
@@ -111,6 +111,8 @@
       }
       if (cnt === 1) add(top, 1, '唯一最高声量'); else top = -1;
     }
+    // 军令状：成为获胜方里唯一声量最高的人才算兑现
+    for (let i = 0; i < N; i++) if (plays[i].pledge) { if (top === i) add(i, RULES.vowWin, '军令状兑现'); else add(i, -RULES.vowLoss, '军令状落空'); }
     // 6 其他民望
     for (let i = 0; i < N; i++) {
       const c = plays[i].card;
@@ -159,7 +161,8 @@
       seed: String(seed), rngState: hashSeed('engine:' + seed), seats, options: Object.assign({}, opts.options),
       round: 0, phase: 'debate', turn: 0, chair: 0, firstChair: 0, mood: null, event: null, events: [], deck: [],
       tracks: [0, 0, 0, 0, 0], prestige: new Array(N).fill(RULES.startPrestige),
-      played: [[], [], [], [], []], speeches: [], locks: [], history: [], log: [], result: null, secrets: null
+      played: [[], [], [], [], []], speeches: [], locks: [], history: [], log: [], result: null, secrets: null,
+      pledged: [0, 0, 0, 0, 0] // 各席在第几回合立过军令状，0 为还没用
     };
     if (s.options.secrets !== false) { // 独立随机流：开关密令不改变议程
       const sr = makeRng('secret:' + seed);
@@ -183,6 +186,8 @@
   }
 
   /* ---------- 合法行动 ---------- */
+  // 军令状每局一次，要押得起；s 可以是状态，也可以是视图
+  const canPledge = (s, seat) => !!s.pledged && s.usePledge !== false && !(s.options && s.options.pledges === false) && !s.pledged[seat] && s.prestige[seat] >= RULES.vowLoss;
   function legalActions(s, seat) {
     if (s.phase === 'review') return seat === -1 ? [{ type: 'next' }] : [];
     if (!(seat >= 0 && seat < N)) return [];
@@ -193,12 +198,12 @@
     }
     if (s.phase === 'lock') {
       if (s.locks[seat]) return [];
-      const out = [];
+      const out = [], add = a => { out.push(a); if (canPledge(s, seat)) out.push(Object.assign({ pledge: true }, a)); };
       for (const card of handOf(s.played[seat])) {
         if (card === 'rest') { out.push({ type: 'lock', seat, card, stance: null, target: null }); continue; }
         for (const stance of ['for', 'against']) {
-          if (CARDS[card].target) for (const target of others) out.push({ type: 'lock', seat, card, stance, target });
-          else out.push({ type: 'lock', seat, card, stance, target: null });
+          if (CARDS[card].target) for (const target of others) add({ type: 'lock', seat, card, stance, target });
+          else add({ type: 'lock', seat, card, stance, target: null });
         }
       }
       return out;
@@ -211,7 +216,7 @@
     return Object.assign({}, s, {
       seats: s.seats.map(x => Object.assign({}, x)), tracks: s.tracks.slice(), prestige: s.prestige.slice(),
       played: s.played.map(p => p.slice()), speeches: s.speeches.slice(), locks: s.locks.slice(),
-      history: s.history.slice(), log: s.log.slice()
+      history: s.history.slice(), log: s.log.slice(), pledged: s.pledged.slice()
     });
   }
   function need(ok, msg) { if (!ok) throw new Error(msg); }
@@ -273,8 +278,10 @@
       const isRest = a.card === 'rest';
       need(isRest || a.stance === 'for' || a.stance === 'against', '请选择支持或反对');
       need(!CARDS[a.card].target || (isSeat(a.target) && a.target !== a.seat), '请指定另一位代表');
+      need(!a.pledge || (!isRest && canPledge(state, a.seat)), isRest ? '休会时不能立军令状' : `军令状每局只能立一次，且至少要有 ${RULES.vowLoss} 民望`);
       const s = copy(state);
       const pl = { card: a.card, stance: isRest ? null : a.stance, target: CARDS[a.card].target ? a.target : null };
+      if (a.pledge) pl.pledge = true;
       s.locks[a.seat] = pl;
       push(s, 'action', a.seat, `${nm(s, a.seat)} 已锁定。`, { type: 'locked' });
       push(s, 'action', a.seat, `${nm(s, a.seat)} 锁定：${playText(s, pl)}`, { type: 'lockdetail', byHuman: state.seats[a.seat].human }, [a.seat]);
@@ -287,7 +294,7 @@
   function playText(s, pl) {
     let t = `「${CARDS[pl.card].name}」`;
     if (pl.target !== null) t += `→${nm(s, pl.target)}`;
-    if (pl.stance) t += `（${STANCE[pl.stance]}）`;
+    if (pl.stance) t += `（${STANCE[pl.stance]}${pl.pledge ? '，军令状' : ''}）`;
     return t;
   }
 
@@ -326,6 +333,9 @@
       : `${nm(s, q.from)} 质询 ${nm(s, q.to)}，落空`) });
     const side = k => { const v = []; for (let i = 0; i < N; i++) if (r.stance[i] === k) v.push(`${nm(s, i)} ${r.vol[i]}`); return v.join(' + ') || '无人'; };
     steps.push({ title: '声量合计', lines: [`支持 ${r.forVol} = ${side('for')}`, `反对 ${r.againstVol} = ${side('against')}`] });
+    const vows = SEAT_IDS.filter(i => plays[i].pledge);
+    vows.forEach(i => { s.pledged[i] = s.round; });
+    if (vows.length) steps.push({ title: '军令状', lines: vows.map(i => (r.top === i ? `${nm(s, i)} 是获胜方里唯一声量最高的，军令状兑现，得 ${RULES.vowWin}` : `${nm(s, i)} 没能成为获胜方里唯一声量最高的，军令状落空，失 ${RULES.vowLoss}`)) });
 
     const trackChange = [];
     [p.x, p.y].forEach((k, n) => {
@@ -370,7 +380,7 @@
 
   /* ---------- 终局颁奖：全部由公开历史推出 ---------- */
   function awards(s) {
-    const zero = () => new Array(N).fill(0), c = { top: zero(), lie: zero(), said: zero(), hit: zero(), got: zero(), clash: zero() };
+    const zero = () => new Array(N).fill(0), c = { top: zero(), lie: zero(), said: zero(), hit: zero(), got: zero(), clash: zero(), vow: zero(), fool: zero() };
     const lead = []; // 每回合结束时的领先者（并列则为 -1）
     s.history.forEach(h => {
       if (h.top >= 0) c.top[h.top]++;
@@ -379,6 +389,7 @@
         const sp = h.speeches[i], p = h.plays[i];
         if (h.queries.some(q => q.hit && q.to === i)) c.got[i]++;
         if (p.card === 'strong' && h.strong > 1) c.clash[i]++;
+        if (p.pledge) c[h.top === i ? 'vow' : 'fool'][i] = h.round;
         const a = sp.claim ? sp.claim === p.card : null, b = sp.stance !== 'undecided' && h.stance[i] ? sp.stance === h.stance[i] : null;
         if (a === null && b === null) continue;
         c.said[i]++; if (a === false || b === false) c.lie[i]++;
@@ -400,6 +411,8 @@
       else if (k >= 7) out.push({ title: '后来居上', seats: [w], text: k === lead.length - 1 ? '最后一回合才反超' : `第 ${k + 1} 回合才反超，一直领先到闭幕` });
       else out.push({ title: '一路领跑', seats: [w], text: `从第 ${k + 1} 回合起再没让出头名` });
     }
+    const vows = (k, title, text) => { const who = SEAT_IDS.filter(i => c[k][i]); if (who.length && who.length <= 2) out.push({ title, seats: who, text: `${who.map(i => `第 ${c[k][i]} 回合`).join('、')}${text}` }); };
+    vows('vow', '军令如山', '立下军令状并兑现'); vows('fool', '立状翻车', '的军令状没能兑现');
     best('全场最响', c.top, 2, n => `${n} 次独占最高声量`);
     best('首席监察', c.hit, 2, n => `质询命中 ${n} 次`);
     best('众矢之的', c.got, 2, n => `${n} 个回合被质询问倒`);
@@ -425,7 +438,9 @@
     const actual = score(h.plays[seat]); let best = h.plays[seat], top = actual;
     for (const card of handOf(used)) for (const stance of card === 'rest' ? [null] : ['for', 'against']) for (let t = 0; t < (CARDS[card].target ? N : 1); t++) {
       if (CARDS[card].target && t === seat) continue;
-      const play = { card, stance, target: CARDS[card].target ? t : null }, v = score(play);
+      const play = { card, stance, target: CARDS[card].target ? t : null };
+      if (h.plays[seat].pledge && card !== 'rest') play.pledge = true; // 立没立军令状照旧，只比出牌
+      const v = score(play);
       if (v > top) { top = v; best = play; }
     }
     return { play: best, actual, gain: top - actual };
@@ -446,6 +461,7 @@
       log: s.log.filter(e => god || e.visibleTo === 'all' || e.visibleTo.includes(seat)),
       result: s.result
     };
+    v.pledged = s.pledged; v.usePledge = s.options.pledges !== false;
     v.useSecrets = !!s.secrets;
     v.secrets = s.phase === 'over' || god ? s.secrets : null;
     if (seat >= 0) { v.myLock = s.locks[seat]; v.mySecret = s.secrets ? s.secrets[seat] : null; }
@@ -454,7 +470,7 @@
   }
 
   NS.game = {
-    createGame, legalActions, applyAction, viewFor, isOver, awards, hindsight,
+    createGame, legalActions, canPledge, applyAction, viewFor, isOver, awards, hindsight,
     settle, handOf, platformOf, tracksAfter, trackShift, moodVolume, makeRng, sign, STANCE
   };
 })(typeof window !== 'undefined' ? window : globalThis);

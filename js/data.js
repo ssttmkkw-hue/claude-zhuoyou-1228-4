@@ -36,6 +36,7 @@
   const RULES = {
     rounds: 10, eventRounds: [3, 6, 8, 10], startPrestige: 3, trackMin: -3, trackMax: 3,
     moodBonus: 2, clashVol: 2, secondBonus: 1, queryHit: 2, queryMiss: -1, queriedLoss: -1,
+    vowWin: 3, vowLoss: 2, // 军令状：兑现得几分、落空赔几分（也是立状所需的最低民望）
     secretPoints: 4, secretHigh: 2, secretLow: -1
   };
 

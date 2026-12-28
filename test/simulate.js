@@ -47,6 +47,22 @@ eq(G.tracksAfter([2, -3, 0, 0, 0], p1, 'for'), [3, -3, 0, 0, 0], '轨道截断')
   eq(s.events.map((e, i) => (e ? i + 1 : 0)).filter(Boolean), D.RULES.eventRounds, '事件回合'); eq(new Set(n).size, n.length, '事件不重复'); ok(n.every(e => D.EVENTS[e]));
   ok(G.createGame({ seed: 'ev', options: { events: false } }).events.every(e => !e), '可关闭事件');
 }
+{ // 军令状
+  const V = (...a) => Object.assign(P(...a), { pledge: true });
+  let d = settle([V('strong', 'for'), P('data', 'against'), P('please', 'for'), P('rest'), P('rest')]).delta;
+  eq(d[0], 3 + D.RULES.vowWin, '兑现');
+  d = settle([V('data', 'for'), P('data', 'for'), P('please', 'against'), P('rest'), P('rest')]).delta; eq(d[0], 1 - D.RULES.vowLoss, '同边声量并列则落空');
+  d = settle([V('data', 'for'), P('joke', 'against'), P('rest'), P('rest'), P('rest')]).delta; eq(d[0], -D.RULES.vowLoss, '搁置则落空');
+  d = settle([V('strong', 'for'), P('query', 'for', 0), P('rest'), P('rest'), P('rest')]).delta; eq(d[0], 1 - 1 - D.RULES.vowLoss, '被质询则落空');
+  const base = Object.assign({}, G.createGame({ seed: 'vow' }), { phase: 'lock', turn: null }), vow = { type: 'lock', seat: 0, card: 'data', stance: 'for', pledge: true };
+  let s = G.applyAction(base, vow); eq(s.locks[0].pledge, true); eq(G.viewFor(s, 1).pledged, [0, 0, 0, 0, 0], '亮牌前不公开'); ok(!JSON.stringify(G.viewFor(s, 1)).includes('军令状'), '日志不泄密');
+  s = [1, 2, 3, 4].reduce((a, i) => G.applyAction(a, Object.assign({ type: 'lock', seat: i }, P('rest'))), s); eq(s.pledged, [1, 0, 0, 0, 0]); eq(base.pledged, [0, 0, 0, 0, 0], '不修改旧状态');
+  assert.throws(() => G.applyAction(Object.assign({}, base, { pledged: [2, 0, 0, 0, 0] }), vow), /一次/);
+  assert.throws(() => G.applyAction(Object.assign({}, base, { prestige: [1, 3, 3, 3, 3] }), vow), /民望/);
+  assert.throws(() => G.applyAction(Object.assign({}, base, { options: { pledges: false } }), vow), /军令状/);
+  assert.throws(() => G.applyAction(base, { type: 'lock', seat: 0, card: 'rest', pledge: true }), /休会/);
+  ok(G.legalActions(base, 0).some(a => a.pledge) && !G.legalActions(Object.assign({}, base, { options: { pledges: false } }), 0).some(a => a.pledge), '合法行动含军令状');
+}
 { // 非法行动
   const s = G.createGame({ seed: 'bad' }), t = s.turn;
   const before = JSON.stringify(s);
@@ -69,6 +85,8 @@ function checkTable(t) {
   const s = t.state, res = G.isOver(s);
   ok(res && res.winners.length >= 1, '有胜负'); eq(s.history.length, 10, '10 回合');
   const best = Math.max(...res.scores.map(x => x.total)); res.scores.forEach((x, i) => { const hit = s.secrets && D.secretHit(s.secrets[i], s.tracks); eq(x.secret, hit ? D.RULES.secretPoints : 0, '密令计分'); eq(x.total, x.prestige + x.platform + x.secret, '总分构成'); }); ok(res.winners.every(i => res.scores[i].total === best));
+  for (let i = 0; i < 5; i++) { const r = s.history.filter(h => h.plays[i].pledge).map(h => h.round); ok(r.length <= 1, '军令状每局一次'); eq(s.pledged[i], r[0] || 0, '军令状记录'); }
+  const tp = AI.turningPoint(s); ok(tp.round >= 1 && tp.round <= 10 && res.winners.includes(tp.seat) && tp.to >= tp.from, '转折点');
   let pr = [3, 3, 3, 3, 3];
   s.history.forEach(h => {
     h.items.forEach((it, i) => eq(it.reduce((a, x) => a + x.delta, 0), h.prestige[i] - pr[i], '分项之和'));
@@ -155,7 +173,7 @@ for (let g = 0; g < 20; g++) { // 中途随机接管与离席
 
 /* ---------- 续局：任意时刻存下流水，重放后状态与后续走向完全一致 ---------- */
 for (let g = 0; g < 12; g++) {
-  const rng = G.makeRng('rp' + g), opt = { seed: 'rp' + g, difficulty: ['easy', 'normal', 'hard'][g % 3], events: g % 4 !== 0, secrets: g % 5 !== 0 }, t = AI.createTable(opt);
+  const rng = G.makeRng('rp' + g), opt = { seed: 'rp' + g, difficulty: ['easy', 'normal', 'hard'][g % 3], events: g % 4 !== 0, secrets: g % 5 !== 0, pledges: g % 4 !== 1 }, t = AI.createTable(opt);
   const stop = 10 + Math.floor(rng() * 100); let n = 0, t2 = null;
   const step = tb => { const x = tb.next(); if (x === 'human') tb.auto(tb.waitingSeat()); return x; };
   while (step(t) !== 'over') {
@@ -194,6 +212,13 @@ for (let g = 0; g < 12; g++) {
   }
   ok(p / n > 0.33, '密令推断应明显好于瞎猜的 25%：' + p / n); console.log(`密令推断：给真实密令的平均概率 ${(p / n * 100).toFixed(1)}%（瞎猜 25%）`);
   checkTable(run({ seed: 'nosec', secrets: false })); checkTable(run({ seed: 'plain', secrets: false, events: false }));
+  const np = run({ seed: 'novow', pledges: false }); checkTable(np); eq(np.state.pledged, [0, 0, 0, 0, 0], '可关闭军令状');
+}
+
+/* ---------- 识别对手：对手是新手时，应更倾向判断为「凭直觉」 ---------- */
+{
+  const guess = lv => { let v = 0, n = 0; for (let g = 0; g < 12; g++) { const t = run({ seed: 'kd' + g, silent: true, levels: ['hard', lv, lv, lv, lv] }); t.minds[0].memory.kind.slice(1).forEach(k => { ok(Math.abs(k.reduce((a, b) => a + b, 0) - 1) < 1e-9, '概率和为 1'); v += k[0]; n++; }); } return v / n; };
+  const e = guess('easy'), h = guess('hard'); ok(e > h + 0.1, `应能分辨新手与高手：${e} ${h}`); console.log(`判断对手凭直觉出牌的概率：真新手 ${pct(e)}，真高手 ${pct(h)}`);
 }
 
 /* ---------- 高手对新手 ---------- */

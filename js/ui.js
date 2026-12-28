@@ -26,12 +26,12 @@
   function load(key, def) { try { return Object.assign({}, def, JSON.parse(localStorage.getItem('mars-council-' + key))); } catch (e) { return Object.assign({}, def); } }
   function save(key, v) { try { localStorage.setItem('mars-council-' + key, JSON.stringify(v)); } catch (e) { /* 静默 */ } }
 
-  const cfg = load('settings', { seat: -1, difficulty: 'normal', speed: '1', autoplay: false, events: true, secrets: true });
+  const cfg = load('settings', { seat: -1, difficulty: 'normal', speed: '1', autoplay: false, events: true, secrets: true, pledges: true });
   if (!DIFFICULTY[cfg.difficulty]) cfg.difficulty = 'normal';
   if (!SPEEDS.some(s => s[0] === cfg.speed)) cfg.speed = '1';
   if (![-1, 0, 1, 2, 3, 4].includes(cfg.seat)) cfg.seat = -1;
   const stats = load('stats', { games: 0, wins: [0, 0, 0, 0, 0], kkGames: 0, kkWins: 0, bets: 0, betHits: 0, streak: 0, bestStreak: 0 });
-  const SAVE_VERSION = 3; // 规则或 AI 改动后要加一，旧存档重放会对不上
+  const SAVE_VERSION = 4; // 规则或 AI 改动后要加一，旧存档重放会对不上
   if (!Array.isArray(stats.wins) || stats.wins.length !== 5) stats.wins = [0, 0, 0, 0, 0];
 
   let cur = null;      // 当前对局
@@ -55,12 +55,12 @@
   // opt: { difficulty, events, god }，省略则用当前设置
   function openTable(seed, seat, opt) {
     clearTimer(); gameNo++; closeDlg();
-    const o = Object.assign({ difficulty: cfg.difficulty, events: cfg.events, secrets: cfg.secrets, god: false }, opt), god = o.god && seat < 0;
+    const o = Object.assign({ difficulty: cfg.difficulty, events: cfg.events, secrets: cfg.secrets, pledges: cfg.pledges, god: false }, opt), god = o.god && seat < 0;
     const seats = SEATS.map(i => (i === seat ? { name: 'kk', human: true } : {}));
     cur = {
-      table: AI.createTable({ seed: seed || newSeed(), seats, difficulty: o.difficulty, events: o.events, secrets: o.secrets }), seat0: seat, events: o.events, secrets: o.secrets,
+      table: AI.createTable({ seed: seed || newSeed(), seats, difficulty: o.difficulty, events: o.events, secrets: o.secrets, pledges: o.pledges }), seat0: seat, events: o.events, secrets: o.secrets, pledges: o.pledges, rush: false,
       cursor: 0, paused: false, god, sawGod: god, waiting: -1, done: false, form: null, bet: null, lastBet: null, peekRound: 0, advice: null,
-      vis: { round: 0, mood: '', event: null, nextEvent: null, proposal: 0, next: null, chair: -1, tracks: [0, 0, 0, 0, 0], prestige: SEATS.map(() => RULES.startPrestige), played: SEATS.map(() => []), speeches: SEATS.map(() => null), locked: SEATS.map(() => false), plays: null, stance: null, hist: 0, tally: null, turn: -1 }
+      vis: { round: 0, mood: '', event: null, nextEvent: null, proposal: 0, next: null, chair: -1, tracks: [0, 0, 0, 0, 0], prestige: SEATS.map(() => RULES.startPrestige), played: SEATS.map(() => []), pledged: [0, 0, 0, 0, 0], was: null, speeches: SEATS.map(() => null), locked: SEATS.map(() => false), plays: null, stance: null, hist: 0, tally: null, turn: -1 }
     };
     $('setup').hidden = true; $('game').hidden = false;
     $('stream').replaceChildren(); $('council').replaceChildren(); $('panel').dataset.k = ''; stick = true; $('latest').hidden = true;
@@ -71,7 +71,7 @@
   function saveGame() {
     if (!cur || cur.done) return;
     const t = cur.table;
-    save('save', { v: SAVE_VERSION, seed: t.seed, difficulty: t.difficulty, events: cur.events, secrets: cur.secrets, bet: cur.bet, peek: cur.peekRound, seat0: cur.seat0, ops: t.ops, cursor: cur.cursor, log: t.state.log.length, round: cur.vis.round, seat: mySeat(), sawGod: cur.sawGod });
+    save('save', { v: SAVE_VERSION, seed: t.seed, difficulty: t.difficulty, events: cur.events, secrets: cur.secrets, pledges: cur.pledges, bet: cur.bet, peek: cur.peekRound, seat0: cur.seat0, ops: t.ops, cursor: cur.cursor, log: t.state.log.length, round: cur.vis.round, seat: mySeat(), sawGod: cur.sawGod });
   }
   function dropSave() { try { localStorage.removeItem('mars-council-save'); } catch (e) { /* 静默 */ } }
   function savedGame() { const s = load('save', {}); return s.v === SAVE_VERSION && Array.isArray(s.ops) && DIFFICULTY[s.difficulty] ? s : null; }
@@ -79,7 +79,7 @@
     const s = savedGame(); if (!s) return;
     let good = false;
     try {
-      openTable(s.seed, s.seat0, { difficulty: s.difficulty, events: s.events, secrets: s.secrets });
+      openTable(s.seed, s.seat0, { difficulty: s.difficulty, events: s.events, secrets: s.secrets, pledges: s.pledges });
       cur.table.replay(s.ops);
       good = cur.table.state.log.length === s.log;
     } catch (e) { good = false; }
@@ -98,7 +98,7 @@
 
   function delayOf(e) {
     const t = e.data.type;
-    if (cfg.speed === '0') return 0;
+    if (cfg.speed === '0' || cur.rush) return 0;
     let ms = 1500;
     if (e.kind === 'say') ms = Math.min(3500, 900 + 45 * e.text.length);
     else if (t === 'locked' || t === 'lockdetail') ms = cur.god ? 900 : 280;
@@ -117,6 +117,7 @@
         const e = log[cur.cursor++];
         applyEntry(cur.vis, e);
         if (!visible(e)) continue;
+        if (cur.rush && (e.data.type === 'reveal' || (e.data.type === 'agenda' && e.round > 1 && mySeat() < 0))) cur.rush = false;
         appendEntry(e);
         renderBoard(); saveGame();
         if (e.data.type === 'over') { finish(); return; }
@@ -124,10 +125,12 @@
         return;
       }
       const r = cur.table.next();
-      if (r === 'human') { cur.waiting = cur.table.waitingSeat(); cur.form = null; cur.advice = null; cur.vis.turn = cur.waiting; renderAll(); saveGame(); return; }
+      if (r === 'human') { cur.rush = false; cur.waiting = cur.table.waitingSeat(); cur.form = null; cur.advice = null; cur.vis.turn = cur.waiting; renderAll(); saveGame(); return; }
       if (r === 'over') { finish(); return; }
     }
   }
+  // 快进：入座时跳到轮到自己或亮牌，旁听时跳到亮牌或下一回合
+  function rush() { if (!cur || cur.done || cur.waiting >= 0) return; cur.rush = true; cur.paused = false; stick = true; tick(); if (cur) renderControls(); }
   function resume() { if (cur && !cur.done && cur.waiting < 0 && !cur.paused) schedule(tick, 0); }
 
   function humanAct(fn) { // kk 提交一步
@@ -151,10 +154,10 @@
     const d = e.data;
     switch (d.type) {
       case 'agenda':
-        Object.assign(v, { round: d.round, mood: d.mood, event: d.event, nextEvent: d.nextEvent, proposal: d.proposal, next: d.next, chair: d.chair, plays: null, stance: null, speeches: SEATS.map(() => null), locked: SEATS.map(() => false), turn: d.chair }); break;
+        Object.assign(v, { round: d.round, mood: d.mood, event: d.event, nextEvent: d.nextEvent, proposal: d.proposal, next: d.next, chair: d.chair, was: null, plays: null, stance: null, speeches: SEATS.map(() => null), locked: SEATS.map(() => false), turn: d.chair }); break;
       case 'speak': v.speeches[e.seat] = d; v.turn = (e.seat + 1) % 5 === v.chair ? -1 : (e.seat + 1) % 5; break;
       case 'locked': v.locked[e.seat] = true; v.turn = -1; break;
-      case 'reveal': v.plays = d.plays; break;
+      case 'reveal': v.plays = d.plays; v.was = AI.totals(v.prestige, v.tracks); d.plays.forEach((x, i) => { if (x.pledge) v.pledged[i] = e.round; }); break;
       case 'tally': v.tally = d; v.tallyRound = e.round; v.stance = d.stance; v.tracks = d.tracks; settleBet(e.round, d.outcome); break;
       case 'payout': v.prestige = d.prestige; v.played = d.played; v.hist = e.round; break;
     }
@@ -205,7 +208,7 @@
         el('span', 'f', shiftText('支持胜', p, 'for', v.event)), el('span', 'a', shiftText('反对胜', p, 'against', v.event))
       ]),
       v.event ? el('div', 'evt', [el('b', '', '突发 ' + EVENTS[v.event].name), el('span', '', EVENTS[v.event].desc)]) : null,
-      me >= 0 ? el('div', 'small dim', leanText(me, p)) : null,
+      me >= 0 && v.tallyRound !== v.round ? el('div', 'small dim', leanText(me, p)) : null, // 结算后国策已变，再算就错了
       mySecret() ? el('div', 'small secret', [el('b', '', '你的密令　'), secretLine(mySecret(), v.tracks)]) : null,
       el('div', 'next', n ? `下一项：${n.title}（${TRACKS[n.x]}／${TRACKS[n.y]}）` + (v.nextEvent ? `。预告突发：${EVENTS[v.nextEvent].name}，${EVENTS[v.nextEvent].brief}` : '') : '这是最后一项提案')
     ] : []);
@@ -218,8 +221,8 @@
       const sp = v.speeches[i];
       if (v.plays) {
         const s = v.stance ? v.stance[i] : v.plays[i].stance;
-        bd = CARDS[v.plays[i].card].short + (s ? '·' + ST[s] : ''); cls = s || '';
-      } else if (v.locked[i]) { bd = '已锁定'; cls = 'lock'; const lk = cur.god && cur.table.state.round === v.round && cur.table.state.locks[i]; if (lk) bd = '锁:' + CARDS[lk.card].short; } else if (sp) { bd = sp.skipped ? '跳过' : '称' + ST[sp.stance]; cls = sp.stance; }
+        bd = CARDS[v.plays[i].card].short + (s ? '·' + ST[s] : '') + (v.plays[i].pledge ? '·状' : ''); cls = s || '';
+      } else if (v.locked[i]) { bd = '已锁定'; cls = 'lock'; const lk = cur.god && cur.table.state.round === v.round && cur.table.state.locks[i]; if (lk) bd = '锁:' + CARDS[lk.card].short + (lk.pledge ? '·状' : ''); } else if (sp) { bd = sp.skipped ? '跳过' : '称' + ST[sp.stance]; cls = sp.stance; }
       const c = ['seat']; if (v.plays && !v.stance) c.push('shown'); if (i === v.turn) c.push('turn'); if (i === me) c.push('me'); if (i === v.chair) c.push('chair'); if (v.hist && tot[i] === boss) c.push('lead');
       const left = 7 - v.played[i].length;
       const node = $('council').children[i];
@@ -227,14 +230,14 @@
       node.setAttribute('aria-label', `${nameOf(i)}，${PARTIES[i].party}，总分 ${tot[i]}，手牌 ${left} 张，${bd}${i === v.chair ? '，首席' : ''}。查看详情`);
       put(node, [
         avatar(i), el('span', 'nm', nameOf(i)), el('span', 'pt', PARTIES[i].party),
-        el('span', 'st num', [el('b', '', String(tot[i]).replace('-', '−')), '分 ', `${left}牌`]),
+        el('span', 'st num', [el('b', '', String(tot[i]).replace('-', '−')), '分 ', v.was && v.hist === v.round ? el('i', 'delta ' + (tot[i] > v.was[i] ? 'up' : tot[i] < v.was[i] ? 'down' : ''), sg(tot[i] - v.was[i])) : `${left}牌`]),
         el('span', 'st wide num', `民望${v.prestige[i]} 纲领${sg(tot[i] - v.prestige[i])}`),
         cur.done ? null : el('span', 'st wide num', `估计胜率 ${Math.round(odds[i] * 100)}%`),
         el('span', 'bd ' + cls, bd)
       ]);
     });
     renderMatrix();
-    if (me < 0) renderPanel();
+    if (cur.waiting < 0) renderPanel(); // 入座后等待时也要刷新，否则结算后手牌还是旧的
   }
   function shiftText(label, p, o, event) {
     const d = G.trackShift(o, event), a = [[p.x, d[0]], [p.y, d[1]]]; if (o === 'against') a.reverse();
@@ -252,7 +255,7 @@
       el('thead', '', el('tr', '', [el('th', '', '回合')].concat(SEATS.map(i => el('th', '', nameOf(i))), el('th', '', '结果')))),
       el('tbody', '', h.slice().reverse().map(r => el('tr', '', [
         el('td', 'nw', full ? [`${r.round} ${r.mood}`, el('div', 'small dim', PROPOSALS[r.proposal - 1].title + (r.event ? `（${EVENTS[r.event].name}）` : ''))] : String(r.round))
-      ].concat(SEATS.map(i => el('td', r.stance[i] ? 'c-' + r.stance[i] : 'dim', CARDS[r.plays[i].card].short + (full ? (r.plays[i].target !== null ? '→' + PARTIES[r.plays[i].target].mark : '') + (r.stance[i] ? ' ' + ST[r.stance[i]] : '') + ' ' + sg(r.net[i]) : ''))),
+      ].concat(SEATS.map(i => el('td', r.stance[i] ? 'c-' + r.stance[i] : 'dim', CARDS[r.plays[i].card].short + (full ? (r.plays[i].target !== null ? '→' + PARTIES[r.plays[i].target].mark : '') + (r.stance[i] ? ' ' + ST[r.stance[i]] : '') + (r.plays[i].pledge ? ' 状' : '') + ' ' + sg(r.net[i]) : ''))),
         el('td', 'nw ' + (r.outcome ? 'c-' + r.outcome : 'dim'), r.outcome === 'for' ? '通过' : r.outcome ? '否决' : '搁置')))))
     ]);
   }
@@ -291,7 +294,7 @@
         return el('div', 'ev agenda', [el('h3', '', `第 ${d.round} 回合　舆情${d.mood}`), el('p', '', `「${p.title.replace('「', '『').replace('」', '』')}」由${nameOf(d.chair)}首先发言。`), d.event ? el('p', 'evt', [el('b', '', '突发 ' + EVENTS[d.event].name), el('span', '', EVENTS[d.event].desc)]) : null].filter(Boolean));
       }
       case 'lockdetail': return el('div', 'ev sys', [e.text, whyNode(e, 'lock')]);
-      case 'reveal': return el('div', 'ev box', [el('h3', '', '亮牌'), el('div', 'plays', d.plays.map((x, i) => el('div', '', [avatar(i), el('span', x.stance ? 'c-' + x.stance : 'dim', CARDS[x.card].name + (x.target !== null ? '→' + nameOf(x.target) : '') + (x.stance ? '，' + ST[x.stance] : ''))])))]);
+      case 'reveal': return el('div', 'ev box', [el('h3', '', '亮牌'), el('div', 'plays', d.plays.map((x, i) => el('div', '', [avatar(i), el('span', x.stance ? 'c-' + x.stance : 'dim', CARDS[x.card].name + (x.target !== null ? '→' + nameOf(x.target) : '') + (x.stance ? '，' + ST[x.stance] : '')), x.pledge ? el('span', 'tag claim', '军令状') : null])))]);
       case 'tally': return el('div', 'ev box', [
         el('div', 'verdict ' + (d.outcome || ''), verdict(d.outcome)), ...bars(d), el('p', 'small dim', e.text),
         el('details', '', [el('summary', '', '计算过程'), ...d.steps.map((s, k) => el('div', '', [el('h4', '', `${k + 1}. ${s.title}`), ...s.lines.map(l => el('p', '', l))]))])
@@ -342,20 +345,27 @@
       const said = lb && lb.round === v.tallyRound ? (lb.hit ? `第 ${lb.round} 回合猜中了` + (stats.streak > 1 ? `，连中 ${stats.streak} 次` : '') : `第 ${lb.round} 回合没猜中`) : '';
       const info = cur.done ? '' : b ? '已押，亮牌前可以改。' + count : cur.god || v.round === cur.peekRound ? '看过隐藏信息的回合不能竞猜。' : said ? said + '。' + count : count || '猜猜这项提案的结果。';
       const quick = cur.done ? null : el('div', 'watch', [
-        el('div', 'row', BETS.map(x => btn(x[1], () => placeBet(x[0]), 'bet-' + x[0], { disabled: !open, 'aria-pressed': String(!!b && b.pick === x[0]), 'data-k': 'b-' + x[0], 'aria-label': '竞猜：' + x[1] })).concat(btn('入座', showJoin, 'primary', { 'data-k': 'join' }))),
+        el('div', 'row', BETS.map(x => btn(x[1], () => placeBet(x[0]), 'bet-' + x[0], { disabled: !open, 'aria-pressed': String(!!b && b.pick === x[0]), 'data-k': 'b-' + x[0], 'aria-label': '竞猜：' + x[1] })).concat(rushBtn(), btn('入座', showJoin, 'primary', { 'data-k': 'join' }))),
         el('p', 'small dim', info)
       ]);
       put(p, [quick].concat(el('div', 'last', t ? [el('h3', '', `第 ${cur.vis.tallyRound} 回合声量`), ...bars(t), el('div', 'verdict ' + (t.outcome || ''), verdict(t.outcome))] : [el('p', 'dim', '你在旁听席。点任一代表，可以看手牌、纲领和言行记录。想下场随时点「入座」。')])));
       if (key) { const f = p.querySelector(`[data-k="${key}"]`); if (f && !f.disabled) f.focus({ preventScroll: true }); }
       return;
     }
+    if (cur.waiting < 0) {
+      const sig = JSON.stringify(['seat', gameNo, me, cur.vis.round, cur.vis.hist, cur.done]);
+      if (p.dataset.k === sig) return;
+      p.dataset.k = sig;
+      put(p, [handNode(me, null), cur.done ? null : el('div', 'row', rushBtn('快进到我'))]); if (key) { const f = p.querySelector(`[data-k="${key}"]`); if (f) f.focus({ preventScroll: true }); }
+      return;
+    }
     p.dataset.k = '';
-    if (cur.waiting < 0) { put(p, [handNode(me, null)]); return; }
     const top = p.scrollTop;
     if (cur.table.state.phase === 'debate') put(p, debateForm(me)); else put(p, lockForm(me));
     p.scrollTop = top;
     if (key) { const f = p.querySelector(`[data-k="${key}"]`); if (f) f.focus({ preventScroll: true }); }
   }
+  function rushBtn(text) { return btn(text || '快进', rush, '', { 'data-k': 'rush', 'aria-label': mySeat() < 0 ? '快进到亮牌或下一回合' : '快进到轮到我或亮牌' }); }
   function handNode(me, onPick) {
     const mood = cur.vis.mood, ev = cur.vis.event, played = cur.vis.played[me], f = cur.form;
     return el('div', 'hand', CARD_ORDER.map(c => {
@@ -415,7 +425,7 @@
     ];
   }
   function lockForm(me) {
-    const f = cur.form || (cur.form = { card: null, stance: null, target: null });
+    const f = cur.form || (cur.form = { card: null, stance: null, target: null, pledge: false });
     const kids = [el('h3', '', ['秘密选一张牌　', el('span', 'small dim', mouthCount(cur.vis))]), handNode(me, c => pickCard(c)), adviceNode(me)];
     const c = f.card ? CARDS[f.card] : null;
     if (c) {
@@ -429,15 +439,18 @@
       if (f.card !== 'rest') {
         if (f.card === 'second') kids.push(el('p', 'small dim', '下面的立场只在对方打出附议或休会时生效。'));
         kids.push(stanceRow(f, ['for', 'against']));
+        const st = cur.table.state;
+        if (G.canPledge(st, me)) kids.push(btn(f.pledge ? `已立军令状，赢 ${RULES.vowWin} 赔 ${RULES.vowLoss}` : `立军令状：独占最高声量 +${RULES.vowWin}`, () => { f.pledge = !f.pledge; renderPanel(); }, 'vow', { 'aria-pressed': String(f.pledge), 'data-k': 'vow', title: '成为获胜方里唯一声量最高的人才算兑现' }));
+        else if (cur.pledges) kids.push(el('p', 'small dim', st.pledged[me] ? `军令状已在第 ${st.pledged[me]} 回合用掉。` : `民望不足 ${RULES.vowLoss}，押不起军令状。`));
       }
     }
     const ready = c && (f.card === 'rest' || f.stance) && (!c.target || f.target !== null);
     const hint = !c ? '先选牌' : c.target && f.target === null ? '再选目标' : f.card !== 'rest' && !f.stance ? '再选立场' : '锁定';
-    kids.push(el('div', 'row act', [btn(hint, () => humanAct(() => cur.table.act({ type: 'lock', seat: me, card: f.card, stance: f.card === 'rest' ? null : f.stance, target: f.target })), 'primary', { disabled: !ready, 'data-k': 'go' }), adviseBtn(me), autoBtn(me)]));
+    kids.push(el('div', 'row act', [btn(hint, () => humanAct(() => cur.table.act(Object.assign({ type: 'lock', seat: me, card: f.card, stance: f.card === 'rest' ? null : f.stance, target: f.target }, f.pledge && f.card !== 'rest' ? { pledge: true } : null))), 'primary', { disabled: !ready, 'data-k': 'go' }), adviseBtn(me), autoBtn(me)]));
     return kids;
   }
 
-  function pickCard(c) { const f = cur.form; f.card = c; if (!CARDS[c].target) f.target = null; renderPanel(); $('panel').scrollTop = $('panel').scrollHeight; } // 小屏上把目标和立场按钮滚进视野
+  function pickCard(c) { const f = cur.form; f.card = c; if (!CARDS[c].target) f.target = null; renderPanel(); if (window.innerWidth < 900) $('panel').scrollTop = $('panel').scrollHeight; } // 小屏上把目标和立场按钮滚进视野
 
   function renderControls() {
     const c = $('controls'), a = document.activeElement, key = a && c.contains(a) ? a.dataset.k : null;
@@ -445,8 +458,8 @@
     const sp = el('select', '', SPEEDS.map(s => new Option(s[1], s[0])), { 'aria-label': '速度', 'data-k': 'speed', on: ev => { cfg.speed = ev.target.value; save('settings', cfg); resume(); } });
     sp.value = cfg.speed;
     put(c, [
-      btn(cur.paused ? '继续' : '暂停', () => { cur.paused = !cur.paused; if (cur.paused) clearTimer(); else resume(); renderControls(); }, '', { disabled: cur.done, 'data-k': 'pause' }),
-      btn('单步', () => { cur.paused = true; if (cur.waiting < 0) tick(); if (cur) renderControls(); }, '', { disabled: cur.done || cur.waiting >= 0, 'data-k': 'step' }),
+      btn(cur.paused ? '继续' : '暂停', () => { cur.paused = !cur.paused; cur.rush = false; if (cur.paused) clearTimer(); else resume(); renderControls(); }, '', { disabled: cur.done, 'data-k': 'pause' }),
+      btn('单步', () => { cur.paused = true; cur.rush = false; if (cur.waiting < 0) tick(); if (cur) renderControls(); }, '', { disabled: cur.done || cur.waiting >= 0, 'data-k': 'step' }),
       sp,
       btn('重开', showRestart, '', { 'data-k': 'again' }),
       btn(cur.god ? '上帝' : '悬念', () => { cur.god = !cur.god; if (cur.god && !cur.done) { cur.sawGod = true; cur.peekRound = cur.vis.round; if (cur.bet) cur.bet = null; } else if (!cur.done) cur.peekRound = cur.vis.round; rebuildStream(); renderAll(); }, '', { disabled: noGod, 'aria-pressed': String(cur.god), 'data-k': 'god', 'aria-label': `视角：${cur.god ? '上帝' : '悬念'}，点击切换`, title: noGod ? '参与对局时不能使用上帝视角，终局后开放' : '切换悬念／上帝视角' }),
@@ -470,6 +483,7 @@
       el('p', '', `${p.party}。「${p.motto}」`),
       el('p', '', '纲领：' + p.coef.map((c, k) => (c ? `${TRACKS[k]} ×${String(c).replace('-', '−')}` : null)).filter(Boolean).join('，')),
       el('p', '', `民望 ${v.prestige[i]}，纲领分 ${sg(G.platformOf(i, v.tracks))}，剩余手牌 ${hand.length} 张：${hand.map(c => CARDS[c].short).join('、')}`),
+      cur.pledges ? el('p', '', v.pledged[i] ? `军令状：第 ${v.pledged[i]} 回合已用` : '军令状：还没用') : null,
       secretNode(i),
       el('h3', '', '最近三回合')
     ];
@@ -511,13 +525,13 @@
     if (cur.done) return;
     if (cur.table.state.phase === 'over') { openDlg('来晚一步', [el('p', '', '最后一回合已经结算，本局没有席位可坐了。下一局可以在开局页先选好座位。')]); return; }
     const me = mySeat();
-    if (me >= 0) cur.table.leaveSeat(me);
+    if (me >= 0) { cur.table.leaveSeat(me); if (cur.secrets) cur.sawGod = true; } // 已经知道那一席的密令
     cur.table.takeSeat(i, 'kk');
     afterSeatChange();
   }
-  function leave(i) { if (cur.done || cur.table.state.phase === 'over') return; cur.table.leaveSeat(i); afterSeatChange(); }
+  function leave(i) { if (cur.done || cur.table.state.phase === 'over') return; cur.table.leaveSeat(i); if (cur.secrets) cur.sawGod = true; afterSeatChange(); }
   function afterSeatChange() {
-    cur.god = false; cur.waiting = -1; cur.form = null; cur.bet = null; cur.advice = null; stick = true;
+    cur.god = false; cur.rush = false; cur.waiting = -1; cur.form = null; cur.bet = null; cur.advice = null; stick = true;
     cfg.seat = mySeat(); save('settings', cfg);
     rebuildStream(); renderAll(); saveGame();
     if (cur.paused) { if (mySeat() >= 0) { cur.paused = false; renderControls(); } }
@@ -525,7 +539,7 @@
   }
 
   function showRestart() {
-    const seed = cur.table.seed, seat = cfg.seat, same = { difficulty: cur.table.difficulty, events: cur.events, secrets: cur.secrets };
+    const seed = cur.table.seed, seat = cfg.seat, same = { difficulty: cur.table.difficulty, events: cur.events, secrets: cur.secrets, pledges: cur.pledges };
     openDlg('重开一局', [
       el('p', 'dim', `本局种子：${seed}`),
       btn('新的一局，设置不变', () => startGame(newSeed(), seat), 'primary'),
@@ -563,6 +577,7 @@
         el('thead', '', el('tr', '', ['', '代表', '民望', '纲领', cur.secrets ? '密令' : null, '总分'].filter(x => x !== null).map(x => el('th', '', x)))),
         el('tbody', '', r.ranking.map((i, k) => el('tr', r.winners.includes(i) ? 'win' : '', [el('td', 'num', r.winners.includes(i) ? '胜' : String(k + 1)), el('td', '', `${nameOf(i)}（${PARTIES[i].party}）`), el('td', 'num', String(r.scores[i].prestige)), el('td', 'num', sg(r.scores[i].platform)), cur.secrets ? el('td', 'num', r.scores[i].secret ? '+' + r.scores[i].secret : '0') : null, el('td', 'num', String(r.scores[i].total).replace('-', '−'))])))
       ])),
+      turnNode(),
       raceNode(),
       aw.length ? el('div', '', [el('h3', '', '本届奖项'), el('ul', 'awards', aw.map(a => el('li', '', [el('b', '', a.title), ` ${a.seats.map(nameOf).join('、')}：${a.text}`])))]) : null,
       el('p', 'dim', '国策终值：' + TRACKS.map((t, k) => `${t} ${sg(cur.table.state.tracks[k])}`).join('，')),
@@ -574,6 +589,11 @@
       canAuto ? autoCheck(() => { left = 8; run(); }) : null, count
     ]);
     run();
+  }
+  function turnNode() {
+    const t = AI.turningPoint(cur.table.state); if (!t || t.to - t.from < 0.1) return null;
+    const h = cur.table.state.history[t.round - 1], pc = x => Math.round(Math.min(0.99, x) * 100) + '%';
+    return el('div', '', [el('h3', '', '转折点'), el('p', '', `第 ${t.round} 回合「${PROPOSALS[h.proposal - 1].title.replace('「', '『').replace('」', '』')}」，${verdict(h.outcome)}。${nameOf(t.seat)}打出「${CARDS[h.plays[t.seat].card].name}」${h.plays[t.seat].pledge ? '并立了军令状' : ''}，估计胜率从 ${pc(t.from)} 升到 ${pc(t.to)}。`)]);
   }
   /* 走势：每席一格，粗线是本人，细线是其他四席；同一把尺 */
   function raceNode() {
@@ -612,10 +632,11 @@
       el('h3', '', '突发事件'), el('p', '', `第 ${RULES.eventRounds.join('、')} 回合各有一件，提前一回合预告。可以在开局页关掉。`), ul(Object.keys(EVENTS).map(k => `${EVENTS[k].name}：${EVENTS[k].desc}`)),
       el('h3', '', '密令'), el('p', '', `开局时每人暗中领一条密令，要求某条国策轨的终值不低于 +${RULES.secretHigh}，或不高于 −${-RULES.secretLow}。达成加 ${RULES.secretPoints} 分，闭幕时才揭晓。`),
       el('p', '', '密令只会落在自己纲领不涉及的两条轨上，所以每人只有四种可能，点代表就能看到。谁总在不相干的提案上较真，谁就露了馅。议会席位上显示的分数不含密令。可以在开局页关掉。'),
+      el('h3', '', '军令状'), el('p', '', `每人每局一次，锁牌时秘密立下，亮牌时公开。如果你成为获胜方里唯一声量最高的人，额外得 ${RULES.vowWin} 民望；否则失 ${RULES.vowLoss}。休会时不能立，民望不足 ${RULES.vowLoss} 也不能立。撞车、被质询、同边有人声量相同，都会让它落空。可以在开局页关掉。`),
       el('h3', '', '旁听竞猜'), el('p', '', '观战时，亮牌前可以押提案通过、否决还是搁置。只记战绩，不影响对局。'),
       el('h3', '', '党派纲领'), ul(PARTIES.map(p => `${p.name}（${p.party}）：` + p.coef.map((c, k) => (c ? `${TRACKS[k]} ×${String(c).replace('-', '−')}` : null)).filter(Boolean).join('，'))),
       el('p', '', '平分时先比纲领分，再比民望，仍相同则并列。'),
-      el('h3', '', '键盘'), ul(['1–7 选牌；选「附议」「质询」后按 Q W E R 选目标', 'Z 支持，X 反对，C 未定', 'Enter 发言或锁定，H 问参谋', 'P 暂停或继续，N 单步', '旁听时 1 押通过，2 押否决，3 押搁置，J 入座'])
+      el('h3', '', '键盘'), ul(['1–7 选牌；选「附议」「质询」后按 Q W E R 选目标', 'Z 支持，X 反对，C 未定', 'V 立军令状或收回', 'Enter 发言或锁定，H 问参谋', 'P 暂停或继续，N 单步，F 快进', '旁听时 1 押通过，2 押否决，3 押搁置，J 入座'])
     ]);
   }
 
@@ -638,6 +659,7 @@
       el('div', 'opts', [el('label', '', [el('span', '', 'AI 难度'), diff]), el('label', '', [el('span', '', '速度'), speed]), el('label', '', [el('span', '', '随机种子'), seed])]),
       el('label', 'check', [el('input', '', null, { type: 'checkbox', checked: cfg.events, on: ev => { cfg.events = ev.target.checked; save('settings', cfg); } }), '突发事件：四个回合会临时改规则，提前预告']),
       el('label', 'check', [el('input', '', null, { type: 'checkbox', checked: cfg.secrets, on: ev => { cfg.secrets = ev.target.checked; save('settings', cfg); } }), '密令：每人暗中多一个目标，闭幕时揭晓']),
+      el('label', 'check', [el('input', '', null, { type: 'checkbox', checked: cfg.pledges, on: ev => { cfg.pledges = ev.target.checked; save('settings', cfg); } }), '军令状：每人每局可押一次民望，赌自己声量最高']),
       autoCheck(),
       el('div', 'row go', [btn('开始', go, 'primary'), btn('怎么玩', showRules, 'grow')])
     ]);
@@ -660,11 +682,11 @@
       if (!/^[cst]-/.test(ev.target.dataset.k || '')) return;
     }
     const press = key => { const b = document.querySelector(`#panel [data-k="${key}"], #controls [data-k="${key}"]`); if (b && !b.disabled) { ev.preventDefault(); b.click(); } };
-    if (k === 'p') press('pause'); else if (k === 'n') press('step');
+    if (k === 'p') press('pause'); else if (k === 'n') press('step'); else if (k === 'f') press('rush');
     if (mySeat() < 0) { if (k === 'j') press('join'); else if (k >= '1' && k <= '3') press('b-' + BETS[k - 1][0]); return; }
     if (cur.waiting < 0) return;
     if (k === 'enter') press('go'); else if (k === 'h') press('advise');
-    else if (k === 'z') press('s-for'); else if (k === 'x') press('s-against'); else if (k === 'c') press('s-undecided');
+    else if (k === 'z') press('s-for'); else if (k === 'x') press('s-against'); else if (k === 'c') press('s-undecided'); else if (k === 'v') press('vow');
     else if (k >= '1' && k <= '7' && cur.table.state.phase === 'lock') press('c-' + CARD_ORDER[k - 1]);
     else if ('qwer'.includes(k) && k.length === 1) press('t-' + SEATS.filter(i => i !== cur.waiting)['qwer'.indexOf(k)]);
   });

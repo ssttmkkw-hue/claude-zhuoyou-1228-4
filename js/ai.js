@@ -8,14 +8,16 @@
   // 已打出 n 张时，对手选择休会的相对权重（公开可预期）
   const REST_WEIGHT = [0.05, 0.12, 0.3, 0.7, 1.4, 3, 1];
 
-  // 可调参数，由新旧版本对战选出。l2mix：L2 不完全相信「对手都是 L1」，保留一部分 L0 可能性
+  // 可调参数，由新旧版本对战选出。kinds：初次见面时，对手属于「凭直觉、会推演、还会猜人」三类的先验
   const TUNE = {
-    l2mix: 0.25, l2rate: 1, l2n: 24, l2temp: 0.7, l2trust: 0.6, // L2 采样数、对手的失误程度、对其发言的采信程度
+    kinds: [0.12, 0.38, 0.5], l2rate: 1, l2n: 24, l2temp: 1, l2trust: 0.6, // L2 采样数、对手的失误程度、对其发言的采信程度
     lean: 1.1, noise: 0.1, future: 1,                      // 立场对收益差的敏感度、随手乱投的比例、是否按终局期望估国策
-    card: 0.15, horizon: 3,                               // 手里每张牌的未来价值，最多看几回合
-    worth: { strong: 1, data: 1, joke: 1, please: 1, second: 1, query: 1, rest: 1 },
+    pay: { strong: 1.2, data: 0.9, joke: 0.9, please: 1.4, second: 0.8, query: 0.9, rest: 0.2 }, // 每张牌平均能挣几分，用来推算手牌价值
+    swing: 0.8, hand: 1,                                  // 各回合行情的起伏（越大，手里选择越多越值钱）；手牌价值的权重
+    rep: 1,                                               // 是否参考 AI 代表公开的性格
     tauBase: 0.5, tauRound: 2.4,                          // 胜率估计的不确定度：基数 + 系数×√剩余回合
     oddsBase: 0.5, oddsRound: 2.4,                        // 界面显示的胜率，按实际对局校准
+    vowMean: 0.3, vowSd: 0.8, vowCut: [0.22, 0.06],         // 对「能兑现」总是偏乐观，按 L1、L2 的实测偏差打折；军令状在普通回合能换来的好处，用来推算「再等等」值多少
     rival: 1                                              // 0 只看自己得分，1 完全按胜率
   };
   const SAMPLES = { easy: 60, normal: 80, hard: 200 };
@@ -31,6 +33,7 @@
     return {
       seat, seen: 0, consist: [0.65, 0.65, 0.65, 0.65, 0.65],
       freq: SEATS.map(() => { const o = {}; CARD_ORDER.forEach(c => { o[c] = 1; }); return o; }),
+      kind: SEATS.map(() => TUNE.kinds.slice()), guess: null, // 每位对手属于三种思考方式的概率，以及上次锁牌时的三种预测
       emotion: 'calm', quiet: 0, calledRound: 0, plan: null
     };
   }
@@ -42,6 +45,7 @@
     return n ? ok / n : null;
   }
   function updateMemory(mem, view) {
+    if (!mem.met) { mem.met = true; SEATS.forEach(i => { const w = personaAt(view, i); if (w) mem.consist[i] = w.honesty; }); } // 初次见面，先按名声估计守信程度
     for (; mem.seen < view.history.length; mem.seen++) {
       const h = view.history[mem.seen];
       for (let i = 0; i < N; i++) {
@@ -49,6 +53,12 @@
         const k = speechKept(h.speeches[i], h.plays[i], h.stance[i]);
         if (k !== null) mem.consist[i] = mem.consist[i] * 0.75 + k * 0.25;
       }
+      if (mem.guess && mem.guess.round === h.round) mem.guess.of.forEach((g, i) => { // 哪种预测更准，就更信哪种
+        if (!g) return;
+        const c = h.plays[i].card, st = h.plays[i].stance;
+        const w = mem.kind[i].map((p, k) => p * ((g[k].p[c] || 0) + 0.02) * (st && c !== 'second' ? (st === 'for' ? g[k].f : 1 - g[k].f) : 1)), sum = w.reduce((a, b) => a + b, 0);
+        mem.kind[i] = w.map((v, k) => 0.94 * v / sum + 0.06 * TUNE.kinds[k]); // 留一点余地，对手可能换人或换路数
+      });
       // 情绪
       const d = h.net[mem.seat], tot = totals(h.prestige, h.tracks), gap = Math.max.apply(null, tot) - tot[mem.seat];
       if (d < 0) { mem.emotion = 'annoyed'; mem.quiet = 0; }
@@ -102,6 +112,36 @@
     let v = 0; for (let k = 0; k < N; k++) if (PARTIES[i].coef[k]) v += PARTIES[i].coef[k] * outlook(left, tracks[k]).mean;
     return v;
   }
+  /*
+   * 手牌价值表：HAND[剩余回合][手牌位图]。每回合从手里挑一张，收益为平均收益加随机行情，
+   * 打掉就少一张，休会则全部收回；倒推得到「留着这手牌还能多挣几分」。
+   */
+  const FULL = (1 << CARD_ORDER.length) - 1, BIT = {};
+  CARD_ORDER.forEach((c, k) => { BIT[c] = 1 << k; });
+  let HAND = null;
+  function retune() {
+    HAND = [new Float64Array(FULL + 1)];
+    for (let n = 1; n <= RULES.rounds; n++) {
+      const row = new Float64Array(FULL + 1), prev = HAND[n - 1], b = TUNE.swing;
+      for (let m = 1; m <= FULL; m++) {
+        let s = 0;
+        for (const c of CARD_ORDER) if (m & BIT[c]) s += Math.exp((TUNE.pay[c] + prev[c === 'rest' ? FULL : m & ~BIT[c]]) / b);
+        row[m] = b * Math.log(s);
+      }
+      HAND.push(row);
+    }
+  }
+  retune();
+  // 留着军令状不用的价值：每回合遇到一个随机机会，比再等下去更好才用
+  function holdValue(left) {
+    let w = 0; const q = [-1.53, -0.89, -0.49, -0.16, 0.16, 0.49, 0.89, 1.53];
+    for (let n = 0; n < left; n++) w = q.reduce((a, z) => a + Math.max(w, TUNE.vowMean + TUNE.vowSd * z), 0) / q.length;
+    return w;
+  }
+  const vowMean = p => p * RULES.vowWin - (1 - p) * RULES.vowLoss; // 兑现概率 → 期望得分
+  const maskOf = hand => hand.reduce((a, c) => a | BIT[c], 0);
+  // 打出这张牌后，手牌价值比「原封不动」多多少（休会为正，其余为负）
+  const handShift = (left, mask, card) => TUNE.hand * (HAND[left][card === 'rest' ? FULL : mask & ~BIT[card]] - HAND[left][mask]);
   const lean = gap => TUNE.noise / 2 + (1 - TUNE.noise) / (1 + Math.exp(-TUNE.lean * gap));
 
   /* 从公开投票反推密令：每席四种可能，返回各自的概率（顺序同 SECRETS） */
@@ -129,9 +169,9 @@
     const tFor = G.tracksAfter(view.tracks, prop, 'for', view.event), tAg = G.tracksAfter(view.tracks, prop, 'against', view.event);
     const left = view.rounds - view.round;
     const ctx = {
-      view, mem, prop, mood: view.mood, event: view.event, left, cardValue: TUNE.card * Math.min(left, TUNE.horizon),
+      view, mem, prop, mood: view.mood, event: view.event, left,
       tau: TUNE.tauBase + TUNE.tauRound * Math.sqrt(left), base: [],
-      hands: view.played.map(G.handOf), gap: [],
+      hands: view.played.map(G.handOf), masks: view.played.map(p => maskOf(G.handOf(p))), gap: [],
       val: [], gainFor: [], gainAg: [], lean: [], leans: [] // 含终局展望与密令的估值，只用于决策
     };
     const post = view.useSecrets ? readSecrets(view.history) : null;
@@ -209,13 +249,13 @@
    * util：换算成「分」的胜率变化。把五人总分差放进 softmax 估胜率，
    * 所以落后者会主动拦领先者，末回合只认能不能赢。rival=false 时不算，等于 mean。
    */
-  function evaluate(ctx, seat, cands, sampler, n, rival) {
-    const K = cands.length, sum = new Array(K).fill(0), sq = new Array(K).fill(0);
-    const pr = ctx.view.prestige, V = ctx.cardValue, tau = ctx.tau, W = TUNE.worth;
+  function evaluate(ctx, seat, cands, sampler, n, rival, vow) { // vow：可以立军令状时传入兑现概率的折扣，否则为 null
+    const can = typeof vow === 'number', K = cands.length, sum = new Array(K).fill(0), sq = new Array(K).fill(0);
+    const pr = ctx.view.prestige, tau = ctx.tau;
+    const vwin = new Array(K).fill(0), side = new Array(K).fill(0), up = Math.exp(-RULES.vowWin / tau), down = Math.exp(RULES.vowLoss / tau); // 立军令状后的胜率，和兑现的次数
     const win = new Array(K).fill(0), tot = [0, 0, 0, 0, 0];
-    // 相对于「都不出牌」的手牌价值变化
-    const back = V * ctx.view.played[seat].reduce((a, c) => a + W[c], 0);
-    const future = cands.map(c => (c.card === 'rest' ? back : -V * W[c.card]));
+    const spend = SEATS.map(j => { const o = {}; ctx.hands[j].forEach(c => { o[c] = handShift(ctx.left, ctx.masks[j], c); }); return o; });
+    const future = cands.map(c => spend[seat][c.card]);
     const share = t => { let s = 0; for (let j = 0; j < N; j++) s += Math.exp((t[j] - t[seat]) / tau); return 1 / s; };
     const p0 = Math.min(0.9, Math.max(0.05, share(ctx.val))), unit = tau / (p0 * (1 - p0));
     const plays = [null, null, null, null, null];
@@ -226,29 +266,38 @@
         const r = G.settle(plays, ctx.mood, false, ctx.event), pf = r.outcome === 'for' ? ctx.gainFor : r.outcome === 'against' ? ctx.gainAg : null;
         const u = Math.max(-pr[seat], r.delta[seat]) + (pf ? pf[seat] : 0) + future[k];
         if (rival) {
-          for (let j = 0; j < N; j++) tot[j] = ctx.val[j] + Math.max(-pr[j], r.delta[j]) + (pf ? pf[j] : 0);
-          tot[seat] += future[k];
-          win[k] += share(tot);
+          for (let j = 0; j < N; j++) tot[j] = ctx.val[j] + Math.max(-pr[j], r.delta[j]) + (pf ? pf[j] : 0) + spend[j][plays[j].card];
+          const p = share(tot); win[k] += p;
+          if (can) vwin[k] += 1 / (1 + (1 / p - 1) * (r.top === seat ? up : down));
         }
+        if (r.top === seat) side[k]++;
         sum[k] += u; sq[k] += u * u;
       }
     }
+    const hold = can ? holdValue(ctx.left) * (rival ? 1 : 0.3) : 0; // 新手沉不住气
     return cands.map((c, k) => {
       const mean = sum[k] / n;
-      return { play: c, mean, win: win[k] / n, util: rival ? mean * (1 - TUNE.rival) + TUNE.rival * (win[k] / n - p0) * unit : mean, sd: Math.sqrt(Math.max(0, sq[k] / n - mean * mean)) };
+      const raw = side[k] / n, right = can ? Math.max(0, raw - vow) : raw;
+      let gain = -1;
+      if (can && c.card !== 'rest') gain = (rival ? (vwin[k] - win[k]) / n * unit : vowMean(raw)) - (raw - right) * (RULES.vowWin + RULES.vowLoss) - hold;
+      return { play: c, mean, win: win[k] / n, right, vow: gain, util: rival ? mean * (1 - TUNE.rival) + TUNE.rival * (win[k] / n - p0) * unit : mean, sd: Math.sqrt(Math.max(0, sq[k] / n - mean * mean)) };
     });
   }
-  function solveL1(ctx, seat, rng, n, rival) {
-    return evaluate(ctx, seat, candidates(ctx, seat), j => sampleL0(ctx.l0[j], rng), n, rival);
+  function solveL1(ctx, seat, rng, n, rival, vow) {
+    return evaluate(ctx, seat, candidates(ctx, seat), j => sampleL0(ctx.l0[j], rng), n, rival, vow);
   }
   /*
    * L2：把每名对手也当成会推演胜率的 L1，算出他对每种出法的偏好，
    * 按「越好越可能、但会失误」折成概率（量化应答），再结合他说过的话。
    */
-  function replyModel(ctx, j, rng) {
-    const best = {}, sp = ctx.view.speeches[j], h = ctx.mem.consist[j] * TUNE.l2trust;
-    solveL1(ctx, j, rng, TUNE.l2n, true).forEach(e => {
-      let v = e.util;
+  const personaAt = (view, j) => (TUNE.rep && !view.seats[j].human ? PERSONAS[PARTIES[j].id] : null); // 性格写在纲领页上，人人可见
+  const drawFrom = (m, rng) => { let r = rng(), k = 0; while (k < m.p.length - 1 && (r -= m.p[k]) > 0) k++; return m.list[k].play; };
+  // others 不为空时，假设 j 也在用这些模型猜别人
+  function replyModel(ctx, j, rng, others) {
+    const best = {}, who = personaAt(ctx.view, j), sp = ctx.view.speeches[j], h = ctx.mem.consist[j] * TUNE.l2trust;
+    const evals = others ? evaluate(ctx, j, candidates(ctx, j), k => (rng() < TUNE.kinds[0] ? sampleL0(ctx.l0[k], rng) : drawFrom(others[k], rng)), TUNE.l2n, true) : solveL1(ctx, j, rng, TUNE.l2n, true);
+    evals.forEach(e => {
+      let v = e.util + (who ? who.risk * e.sd * 0.5 + (who.fav === e.play.card ? 0.3 : 0) : 0);
       if (sp && !sp.skipped && sp.stance === e.play.stance) v += h;
       const b = best[e.play.card] || (best[e.play.card] = []); b.push({ play: e.play, score: v });
     });
@@ -256,10 +305,24 @@
     const w = softWeights(list, TUNE.l2temp), sum = w.reduce((a, b) => a + b, 0), k = sp && sp.claim ? list.findIndex(x => x.play.card === sp.claim) : -1;
     return { list, p: w.map((x, i) => (k < 0 ? x / sum : (x / sum) * (1 - h) + (i === k ? h : 0))) };
   }
-  function solveL2(ctx, seat, rng, n) {
-    const model = SEATS.map(j => (j === seat ? null : replyModel(ctx, j, rng)));
-    const draw = m => { let r = rng(), k = 0; while (k < m.p.length - 1 && (r -= m.p[k]) > 0) k++; return m.list[k].play; };
-    return evaluate(ctx, seat, candidates(ctx, seat), j => (rng() < TUNE.l2mix ? sampleL0(ctx.l0[j], rng) : draw(model[j])), n, true);
+  /* 对每位对手的三种猜法：0 凭直觉（L0），1 会推演但不猜人（L1），2 还会猜别人（L1 对 L1） */
+  function replyModels(ctx, seat, rng) {
+    const first = SEATS.map(j => replyModel(ctx, j, rng));
+    return first.map((m, j) => (j === seat ? null : [ctx.l0[j], m, replyModel(ctx, j, rng, first)]));
+  }
+  function predictions(m) { // { p: 各牌概率, f: 投支持的概率 }
+    return m.map((x, n) => {
+      const p = {}; let f = 0, w = 0;
+      if (!n) { x.hand.forEach((c, k) => { p[c] = x.p[k]; }); return { p, f: Math.min(0.95, Math.max(0.05, x.pf)) }; }
+      x.list.forEach((y, k) => { p[y.play.card] = x.p[k]; if (y.play.stance && y.play.card !== 'second') { w += x.p[k]; if (y.play.stance === 'for') f += x.p[k]; } });
+      return { p, f: w ? Math.min(0.9, Math.max(0.1, f / w)) : 0.5 };
+    });
+  }
+  function solveL2(ctx, seat, rng, n, vow) {
+    const model = replyModels(ctx, seat, rng), kind = ctx.mem.kind;
+    ctx.mem.guess = { round: ctx.view.round, of: model.map(m => m && predictions(m)) };
+    const draw = j => { const r = rng(), k = kind[j]; return r < k[0] ? sampleL0(ctx.l0[j], rng) : drawFrom(model[j][r < k[0] + k[1] ? 1 : 2], rng); };
+    return evaluate(ctx, seat, candidates(ctx, seat), draw, n, true, vow);
   }
 
   function softWeights(list, temp) {
@@ -276,7 +339,7 @@
   }
   const fmt = v => (Math.round(v * 100) / 100).toFixed(2).replace('-', '−');
   function playLabel(p, names) {
-    return CARDS[p.card].name + (p.target !== null ? '→' + names[p.target] : '') + (p.stance ? '·' + G.STANCE[p.stance] : '');
+    return CARDS[p.card].name + (p.target !== null ? '→' + names[p.target] : '') + (p.stance ? '·' + G.STANCE[p.stance] : '') + (p.pledge ? '＋军令状' : '');
   }
 
   // 情绪只轻微修正抽样权重（不超过 15%）
@@ -291,7 +354,7 @@
   function rank(evals, mem, persona, speech) {
     const best = {};
     evals.forEach(e => {
-      let score = e.util;
+      let score = e.util + Math.max(0, e.vow), play = e.vow > 0 ? Object.assign({ pledge: true }, e.play) : e.play;
       if (persona) {
         score += persona.risk * e.sd * 0.5;
         if (persona.fav === e.play.card) score += 0.3;
@@ -302,7 +365,7 @@
         if (speech.claim && speech.claim === e.play.card) score += h;
         if (speech.stance === e.play.stance) score += h;
       }
-      const item = { play: e.play, mean: e.mean, sd: e.sd, score, weight: moodWeight(mem.emotion, e.play.card) };
+      const item = { play, right: e.right, mean: e.mean + (play.pledge ? vowMean(e.right) : 0), sd: e.sd, score, weight: moodWeight(mem.emotion, e.play.card) };
       if (!best[e.play.card] || score > best[e.play.card].score) best[e.play.card] = item;
     });
     return Object.keys(best).map(k => best[k]).sort((a, b) => b.score - a.score);
@@ -396,7 +459,8 @@
     let level = 'L1';
     if (diff === 'easy') level = rng() < 0.5 ? 'L0' : 'L1';
     if (diff === 'hard') level = rng() < TUNE.l2rate ? 'L2' : 'L1';
-    const evals = level === 'L2' ? solveL2(ctx, me, rng, SAMPLES[diff]) : solveL1(ctx, me, rng, SAMPLES[diff], diff !== 'easy');
+    const vow = G.canPledge(view, me) ? (diff === 'easy' ? 0.05 : TUNE.vowCut[level === 'L2' ? 1 : 0]) : null;
+    const evals = level === 'L2' ? solveL2(ctx, me, rng, SAMPLES[diff], vow) : solveL1(ctx, me, rng, SAMPLES[diff], diff !== 'easy', vow);
     const ranked = rank(evals, mem, persona, view.speeches[me]);
     let play;
     if (level === 'L0') play = sampleL0(ctx.l0[me], rng);
@@ -419,9 +483,10 @@
     }
     const sec = view.mySecret; if (sec && play.stance && (sec.track === ctx.prop.x || sec.track === ctx.prop.y)) parts.push(`密令要${D.secretWish(sec)}，${((sec.track === ctx.prop.x) === (play.stance === 'for')) === sec.high ? '这一票顺着它' : '这一票先顾别处'}`);
     if (risk) parts.push(`估计 ${names[risk.j]} 有 ${Math.round(risk.p * 100)}% 会强硬`);
+    if (play.pledge) parts.push(`立军令状：估计有 ${Math.round(e.right * 100)}% 能兑现`);
     if (play.card === 'rest') parts.push(`可收回 ${8 - ctx.hands[me].length} 张牌`);
     return {
-      action: { type: 'lock', seat: me, card: play.card, stance: play.stance, target: play.target },
+      action: Object.assign({ type: 'lock', seat: me, card: play.card, stance: play.stance, target: play.target }, play.pledge ? { pledge: true } : null),
       say: null, reason: parts.join('；') + '。', level,
       top: ranked.slice(0, 3).map(x => ({ label: playLabel(x.play, names), value: fmt(x.mean) }))
     };
@@ -433,15 +498,23 @@
     mem.difficulty = 'hard';
     updateMemory(mem, view); mem.round = view.round; mem.emotion = 'calm'; mem.plan = null;
     const ctx = buildContext(view, mem);
-    const ranked = rank(solveL2(ctx, me, rng, SAMPLES.hard), mem, null, null);
+    const ranked = rank(solveL2(ctx, me, rng, SAMPLES.hard, view.phase === 'lock' && G.canPledge(view, me) ? TUNE.vowCut[1] : null), mem, null, null), blend = (j, get) => mem.guess.of[j].reduce((a, g, k) => a + mem.kind[j][k] * get(g), 0);
     return {
       top: ranked.slice(0, 3).map(x => ({ play: x.play, label: playLabel(x.play, names), value: fmt(x.mean) })),
       reads: SEATS.filter(j => j !== me).map(j => {
-        const m = ctx.l0[j], q = replyModel(ctx, j, rng), o = q.list.map((x, k) => ({ card: x.play.card, p: 0.75 * q.p[k] + 0.25 * m.p[m.hand.indexOf(x.play.card)] })).sort((a, b) => b.p - a.p);
+        const o = ctx.hands[j].map(card => ({ card, p: blend(j, g => g.p[card] || 0) })).sort((a, b) => b.p - a.p);
         const g = ctx.post ? Math.max.apply(null, ctx.post[j]) : 0;
-        return { secret: g ? { p: g, wish: D.secretWish(SECRETS[j][ctx.post[j].indexOf(g)]) } : null, seat: j, cards: o.slice(0, 2), pf: m.pf, trust: mem.consist[j] };
+        return { secret: g ? { p: g, wish: D.secretWish(SECRETS[j][ctx.post[j].indexOf(g)]) } : null, seat: j, cards: o.slice(0, 2), pf: blend(j, g => g.f), trust: mem.consist[j] };
       })
     };
+  }
+
+  /* 转折点：胜者的估计胜率涨得最多的那一回合。只用公开信息 */
+  function turningPoint(s) {
+    const w = s.result.winners[0], odds = (k, p, t) => winOdds(p, t, RULES.rounds - k, s.secrets ? s.history.slice(0, k) : null)[w];
+    let from = odds(0, SEATS.map(() => RULES.startPrestige), [0, 0, 0, 0, 0]), best = null;
+    s.history.forEach((h, n) => { const to = odds(n + 1, h.prestige, h.tracks); if (!best || to - from > best.to - best.from) best = { round: h.round, seat: w, from, to }; from = to; });
+    return best;
   }
 
   /* 统一入口：只接收 viewFor 的结果 */
@@ -458,7 +531,7 @@
   function createTable(opts) {
     const seed = String(opts.seed);
     const t = {
-      seed, difficulty: opts.difficulty || 'normal', state: G.createGame({ seed, seats: opts.seats, options: { difficulty: opts.difficulty, events: opts.events !== false, secrets: opts.secrets !== false } }),
+      seed, difficulty: opts.difficulty || 'normal', state: G.createGame({ seed, seats: opts.seats, options: { difficulty: opts.difficulty, events: opts.events !== false, secrets: opts.secrets !== false, pledges: opts.pledges !== false } }),
       levels: opts.levels || null, thoughts: {}, silent: !!opts.silent, ops: []
     };
     const minds = SEATS.map(i => {
@@ -495,6 +568,8 @@
     function buildReactions() {
       const h = t.state.history[t.state.history.length - 1], nm = names(), out = [];
       const ai = i => !t.state.seats[i].human;
+      const won = i => h.top === i, vows = SEATS.filter(i => h.plays[i].pledge && ai(i));
+      if (vows.length) { const i = vows.find(x => !won(x)); if (i !== undefined) out.push([i, 'vowLost', {}]); else out.push([vows[0], 'vowKept', {}]); }
       if (h.outcome === null) out.push([-1, 'shelve', {}]);
       if (h.strong > 1) {
         const pool = SEATS.filter(i => ai(i) && h.plays[i].card !== 'strong');
@@ -587,5 +662,5 @@
     return t;
   }
 
-  NS.ai = { TUNE, winOdds, decide, createMemory, updateMemory, createTable, facts, totals, readSecrets, outlook, _: { buildContext, replyModel } };
+  NS.ai = { TUNE, retune, winOdds, decide, turningPoint, createMemory, updateMemory, createTable, facts, totals, readSecrets, outlook, _: { buildContext, replyModel } };
 })(typeof window !== 'undefined' ? window : globalThis);
